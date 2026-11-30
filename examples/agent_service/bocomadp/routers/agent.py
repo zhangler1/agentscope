@@ -7,10 +7,10 @@ in ``main.py`` and this router (including the 8 ``/team/*`` endpoints
 and the CRUD expert-team behavior) is registered instead.
 """
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, ValidationError
 
 from agentscope.agent import ContextConfig, ReActConfig
@@ -23,7 +23,25 @@ from agentscope.app.deps import (
     get_session_service,
     get_storage,
 )
-from bocomadp import role_store
+from bocomadp import chat_concurrency_config, role_store
+from bocomadp.agent_delete_service import purge_agent_completely
+from bocomadp.agent_operation_log_store import (
+    OP_CREATE,
+    OP_DELETE,
+    OP_PUBLISH,
+    OP_REVIEW,
+    append_log_safe,
+    list_logs,
+)
+from bocomadp.market_review_store import (
+    REVIEW_TYPE_DELETE,
+    REVIEW_TYPE_PUBLISH,
+    STATUS_APPROVED,
+    STATUS_PENDING,
+    get_review_record,
+    upsert_pending_review,
+)
+from bocomadp.market_store import get_market_entry
 from bocomadp.routers._schema.agent import (
     AgentSchemaResponse,
     AgentSchemaV2Response,
@@ -52,9 +70,12 @@ from agentscope.app.storage import (
 )
 from bocomadp.agent_template_store import get_template_entry
 from bocomadp.agents_extend_store import (
-    delete_agent_extend,
+    batch_get_agent_identity,
     ensure_agent_extend_row,
+    get_agent_identity,
+    set_agent_identity,
 )
+from bocomadp.operator_identity import read_operator_identity
 from bocomadp.team_store import (
     ExpertTeamRelation,
     HandoffRelation,
@@ -177,6 +198,39 @@ async def get_agent_schema_v2() -> AgentSchemaV2Response:
     context_config = schema.get("properties", {}).get("context_config", {})
     context_config.get("properties", {}).pop("summary_schema", None)
     return AgentSchemaV2Response(schema=schema)
+
+
+async def _attach_agent_identity(
+    storage: StorageBase,
+    items: list[TeamAgentView] | list[OwnedAgentView],
+) -> None:
+    """批量给列表视图附创建人姓名 + 更新时间（in-place，一次查询）。
+
+    - ``login_name`` / ``user_name`` 来自 ``agents_extend.payload`` 顶层键；
+      无行 / 老数据缺键 → 空串；
+    - ``update_time`` 复用框架 ``agents.updated_at``（PATCH 时自动写），
+      **不加新列**，与列表项的 ``updated_at`` 同值。
+
+    调用方：``GET /agent/``（分页后当前页）与 ``_to_team_view``（单条详情）。
+    查询异常只打 warning，不影响列表可用（姓名空串兜底）。
+    """
+    if not items:
+        return
+    try:
+        identities = await batch_get_agent_identity(
+            storage, [item.id for item in items],
+        )
+    except Exception as e:  # noqa: BLE001 — 展示字段失败不影响列表可用
+        logger.warning(
+            "attach agent identity failed: %s: %s; fallback to empty names",
+            type(e).__name__, e,
+        )
+        identities = {}
+    for item in items:
+        info = identities.get(item.id, {})
+        item.login_name = info.get("login_name", "")
+        item.user_name = info.get("user_name", "")
+        item.update_time = item.updated_at
 
 
 async def _attach_publish_status(
@@ -439,6 +493,91 @@ def _agent_name(entry: Any) -> str:
 
 
 @agent_router.get(
+    "/operation-logs",
+    summary="操作日志查询（分页 + 按智能体/类型/时间筛选）",
+)
+async def list_operation_logs(
+    agent_id: str | None = Query(default=None, description="按智能体 id 过滤"),
+    operation_type: str | None = Query(
+        default=None,
+        description="create/delete/publish/review；不传或 all = 全部",
+    ),
+    start: str | None = Query(
+        default=None,
+        description="ISO 时间，闭区间起；不带时区偏移按北京时间解释。",
+    ),
+    end: str | None = Query(
+        default=None,
+        description=(
+            "ISO 时间，闭区间止；不带时区偏移按北京时间解释；"
+            "只写日期=包含该日整天（如 2026-11-29）。"
+        ),
+    ),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    user_id: str = Depends(get_current_user_id),
+    storage: StorageBase = Depends(get_storage),
+) -> dict[str, Any]:
+    """四类操作日志（新增/删除/发布/审批），与业务表的写入同事务外追加。
+
+    姓名两列原样返回给前端自行拼接；``start`` / ``end`` 用 ISO 字符串
+    （如 ``2026-11-26T09:00:00``），**不带时区偏移按北京时间解释**
+    （与报表接口同一口径，用户说"11 月 29 日"就是北京 11-29 那天）。
+    """
+
+    def _dt(value: str | None, *, end_of_day: bool = False) -> datetime | None:
+        """入参时间 → UTC naive（写入端 created_at 是 UTC naive）。
+
+        - 不带时区偏移：按**北京时间**解释（``2026-11-29`` = 北京 11-29 00:00）；
+        - 带时区偏移：按偏移换算成 UTC；
+        - ``end_of_day=True`` 且只写日期：取当天最后一刻 23:59:59.999999
+          （``end=2026-11-29`` 含 11-29 整天，与报表同一口径）。
+        比较前统一换算，否则整段差 8 小时（且不报错，静默少查/多查）。
+        """
+        if not value or not value.strip():
+            return None
+        text = value.strip()
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "start/end 必须是 ISO 时间字符串（如 2026-11-29T00:00:00），"
+                    "不带时区偏移时按北京时间解释。"
+                ),
+            ) from None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone(timedelta(hours=8)))
+        if end_of_day and "T" not in text and " " not in text:
+            parsed = parsed.replace(
+                hour=23, minute=59, second=59, microsecond=999999,
+            )
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+    if operation_type and operation_type != "all" and operation_type not in (
+        OP_CREATE,
+        OP_DELETE,
+        OP_PUBLISH,
+        OP_REVIEW,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="operation_type 仅支持 create/delete/publish/review/all。",
+        )
+
+    return await list_logs(
+        storage,
+        agent_id=agent_id,
+        operation_type=operation_type,
+        start=_dt(start),
+        end=_dt(end, end_of_day=True),
+        limit=limit,
+        offset=offset,
+    )
+
+
+@agent_router.get(
     "/",
     response_model=ListAgentsResponse,
     summary="List all agents",
@@ -609,6 +748,8 @@ async def list_agents(
     # （多出 is_team / parent_agent_id / is_self_built 三个专家团字段），
     # 显式转换以通过 Pydantic 校验。
     views = [TeamAgentView(**e.model_dump()) for e in page_entries]
+    # 创建人姓名 + 更新时间批量附带（当前页）
+    await _attach_agent_identity(storage, views)
     # 发布/审批状态批量附带（当前页，与 /agent/owned 同口径）
     await _attach_publish_status(storage, views)
     return ListAgentsResponse(agents=views, total=total)
@@ -743,6 +884,7 @@ async def list_owned_agents(
 )
 async def create_agent(
     body: CreateAgentRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     access: ResourceAccessService = Depends(get_resource_access_service),
@@ -843,8 +985,15 @@ async def create_agent(
     # 会话 → 路由 Pod → exec 列举（Pod 不可用时那条路径会失败）。
     # **尽力而为**：写失败只打 warning —— 读侧找不到记录会自动回源沙箱并
     # 写回（等同于旧行为），不能为一条缓存把已建好的智能体变成 500。
+    identity = read_operator_identity(request)
     try:
         await ensure_agent_extend_row(storage, agent_id, source="agent-create")
+        await set_agent_identity(
+            storage,
+            agent_id,
+            login_name=identity.login_name,
+            user_name=identity.user_name,
+        )
     except Exception:  # noqa: BLE001 —— 缓存预置失败不影响创建主流程
         logger.warning(
             "create_agent: failed to preset agents_extend row for %s",
@@ -868,6 +1017,16 @@ async def create_agent(
     # 表的行决定（有行 = 在市场）。平台内置智能体由运营手动 INSERT
     # 进名单；个人智能体由 owner 调 POST /agent/market/{id}/publish 上架。
 
+    await append_log_safe(
+        storage,
+        operation_type=OP_CREATE,
+        operation_content="新增智能体",
+        agent_id=agent_id,
+        agent_name=body.name,
+        login_name=identity.login_name,
+        user_name=identity.user_name,
+        operator_id=user_id,
+    )
     return CreateAgentResponse(agent_id=agent_id)
 
 
@@ -880,6 +1039,7 @@ async def create_agent(
 async def copy_agent(
     agent_id: str,
     body: CopyAgentRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
     access: ResourceAccessService = Depends(get_resource_access_service),
@@ -962,6 +1122,13 @@ async def copy_agent(
     # 尽力而为：写失败只打 warning —— 读侧找不到记录时仍会回源沙箱。
     try:
         await ensure_agent_extend_row(storage, new_id, source="agent-copy")
+        identity = read_operator_identity(request)
+        await set_agent_identity(
+            storage,
+            new_id,
+            login_name=identity.login_name,
+            user_name=identity.user_name,
+        )
     except Exception:  # noqa: BLE001 —— 缓存预置失败不影响复制主流程
         logger.warning(
             "copy_agent: failed to preset agents_extend row for %s",
@@ -1002,55 +1169,16 @@ async def copy_agent(
     )
 
 
-@agent_router.patch(
-    "/{agent_id}",
-    response_model=TeamAgentView,
-    summary="Update an agent",
-)
-async def update_agent(
-    agent_id: str,
-    body: UpdateAgentRequest,
-    user_id: str = Depends(get_current_user_id),
-    storage: StorageBase = Depends(get_storage),
-    access: ResourceAccessService = Depends(get_resource_access_service),
-) -> TeamAgentView:
-    """Partially update an existing agent configuration.
+async def build_updated_agent(
+    storage: StorageBase,
+    owner_id: str,
+    existing: AgentRecord,
+    updates: dict[str, Any],
+) -> AgentRecord:
+    """把 PATCH 的字段合并进现有 ``AgentData`` 并校验（**不落库**）。
 
-    Only the fields present in the request body are updated; all other fields
-    keep their current values.
-
-    Args:
-        agent_id (`str`): The agent to update.
-        body (`UpdateAgentRequest`): Fields to update.
-        user_id (`str`): Injected authenticated user ID.
-        storage (`StorageBase`): Injected storage backend.
-        access (`ResourceAccessService`): Injected access service.
-
-    Returns:
-        `AgentView`: The full agent record after the update.
-
-    Raises:
-        `HTTPException`: 404 if the agent is not visible to the caller;
-            403 if visible but only readable.
+    团队成员兜底、``AgentData`` 校验都在这里。
     """
-    is_reviewer = await role_store.has_role(user_id, role_store.REVIEWER_ROLE)
-    if is_reviewer:
-        resolved = await _reviewer_resolve_agent(storage, agent_id)
-        if resolved is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Agent '{agent_id}' not found.",
-            )
-        owner_id, existing = resolved
-    else:
-        owner_id, existing = await access.resolve_for_edit(
-            user_id,
-            ResourceKind.AGENT,
-            agent_id,
-        )
-
-    updates = body.model_dump(exclude_none=True)
-
     # Backstop for team members: an agent created as a member under a
     # leader must stay invitable no matter what the frontend sends.
     # Without this, a PATCH that flips ``invite_config.invitable`` off
@@ -1097,58 +1225,40 @@ async def update_agent(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.errors(),
         ) from exc
-    updated_agent = existing.model_copy(
+    return existing.model_copy(
         update={"data": updated_data, "updated_at": datetime.now()},
     )
-    await storage.upsert_agent(owner_id, updated_agent)
-    # 管理员越权编辑他人智能体留痕（普通用户 owner_id 即本人，无需特别标注）。
-    if is_reviewer:
-        from bocomadp.market_audit import log_audit
-
-        log_audit(
-            user_id,
-            "update_agent_by_admin",
-            target=agent_id,
-            detail=f"管理员编辑智能体(owner={owner_id})",
-        )
-    return await _to_team_view(storage, owner_id, updated_agent)
 
 
-@agent_router.delete(
+@agent_router.patch(
     "/{agent_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    summary="Delete an agent",
+    response_model=TeamAgentView,
+    summary="Update an agent",
 )
-async def delete_agent(
+async def update_agent(
     agent_id: str,
+    body: UpdateAgentRequest,
     user_id: str = Depends(get_current_user_id),
-    session_service: SessionService = Depends(get_session_service),
-    access: ResourceAccessService = Depends(get_resource_access_service),
     storage: StorageBase = Depends(get_storage),
-) -> None:
-    """Permanently delete an agent configuration.
+    access: ResourceAccessService = Depends(get_resource_access_service),
+) -> TeamAgentView:
+    """Partially update an existing agent configuration.
 
-    Cascades through every session owned by this agent (and, for team
-    leaders, through every worker session) — cancelling any in-flight
-    chat run, removing storage records, and purging bus state.
+    Only the fields present in the request body are updated; all other fields
+    keep their current values.
 
-    删除成功后**级联清理该智能体的市场档案**（``agent_market`` 行）。
-    不清理会留下孤儿档案（指向已删智能体的死数据）。团队成员级联删除
-    等绕过本接口的路径，由启动时 ``prune_orphan_market_entries`` 兜底。
-
-    同时**级联清理扩展表记录**（``agents_extend`` 行，见
-    :func:`bocomadp.agents_extend_store.delete_agent_extend`），与创建接口
-    预置空记录成对，不留孤儿行；该清理失败只打 warning，不影响删除结果。
+    编辑**不读也不写创建人身份头**：``login_name`` / ``user_name`` 是"谁建的"，
+    建好之后冻结（管理员编辑他人智能体不能把创建人改成自己）。
 
     Args:
-        agent_id (`str`): The agent to delete.
+        agent_id (`str`): The agent to update.
+        body (`UpdateAgentRequest`): Fields to update.
         user_id (`str`): Injected authenticated user ID.
-        session_service (`SessionService`): Injected session service.
-        access (`ResourceAccessService`): Injected access service — used
-            to resolve the owning user and enforce the edit permission
-            when a shared editor deletes the agent.
-        storage (`StorageBase`): Injected storage — used to cascade the
-            agent-market entry and the ``agents_extend`` row.
+        storage (`StorageBase`): Injected storage backend.
+        access (`ResourceAccessService`): Injected access service.
+
+    Returns:
+        `AgentView`: The full agent record after the update.
 
     Raises:
         `HTTPException`: 404 if the agent is not visible to the caller;
@@ -1162,59 +1272,210 @@ async def delete_agent(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Agent '{agent_id}' not found.",
             )
-        owner_id, _ = resolved
+        owner_id, existing = resolved
+    else:
+        owner_id, existing = await access.resolve_for_edit(
+            user_id,
+            ResourceKind.AGENT,
+            agent_id,
+        )
+
+    updates = body.model_dump(exclude_none=True)
+    # 创建人是扩展表 payload 里的键，不属于 AgentData，先摘出来单独处理，
+    # 否则会被 merge 进本体字段导致校验失败。
+    creator_login = updates.pop("login_name", None)
+    creator_name = updates.pop("user_name", None)
+
+    updated_agent = await build_updated_agent(
+        storage,
+        owner_id,
+        existing,
+        updates,
+    )
+
+    await storage.upsert_agent(owner_id, updated_agent)
+    # 创建人**冻结**：编辑不读请求头里的身份头（管理员改别人智能体时
+    # 不能把创建人改成自己）。唯一的例外是 body 里显式传创建人——只给
+    # 存量老智能体补录用，且严格"只补空、不覆盖"：当前已有值一律忽略。
+    if creator_login is not None or creator_name is not None:
+        try:
+            current = await get_agent_identity(storage, agent_id)
+            await set_agent_identity(
+                storage,
+                agent_id,
+                login_name=(
+                    creator_login.strip()
+                    if not current.get("login_name") and creator_login
+                    else None
+                ),
+                user_name=(
+                    creator_name.strip()
+                    if not current.get("user_name") and creator_name
+                    else None
+                ),
+            )
+        except Exception:  # noqa: BLE001 —— 补录失败不影响本体编辑
+            logger.warning(
+                "update_agent: failed to backfill creator identity for %s",
+                agent_id,
+                exc_info=True,
+            )
+    # 管理员越权编辑他人智能体留痕（普通用户 owner_id 即本人，无需特别标注）。
+    if is_reviewer:
         from bocomadp.market_audit import log_audit
 
         log_audit(
             user_id,
-            "delete_agent_by_admin",
+            "update_agent_by_admin",
             target=agent_id,
-            detail=f"管理员删除智能体(owner={owner_id})",
+            detail=f"管理员编辑智能体(owner={owner_id})",
         )
+    view = await _to_team_view(storage, owner_id, updated_agent)
+    return view
+
+
+@agent_router.delete(
+    "/{agent_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete an agent",
+)
+async def delete_agent(
+    agent_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    session_service: SessionService = Depends(get_session_service),
+    access: ResourceAccessService = Depends(get_resource_access_service),
+    storage: StorageBase = Depends(get_storage),
+) -> None:
+    """按发布状态分流删除：未提交/驳回直删，发布中拒绝，已上架走审批。
+
+    - ``not_submitted`` / ``rejected``：真删，级联会话、市场行、两类
+      审批行、扩展表（见 :func:`purge_agent_completely`）；
+    - ``pending``（发布审批中）：409，不能删；
+    - ``approved``（市场名单有行或发布审批已通过）：不真删，写一条
+      ``review_type=delete`` 的 pending 审批，审批人同意后才真删；
+      重复点删除幂等，不刷新审批记录。
+
+    权限判定保持现状：创建者/共享编辑者（``access.resolve_for_edit``）
+    或管理员（``role_store`` reviewer 角色）。
+
+    Args:
+        agent_id (`str`): The agent to delete.
+        request (`Request`): 用于读 ``user_name`` 头作为删除申请人姓名。
+        user_id (`str`): Injected authenticated user ID.
+        session_service (`SessionService`): Injected session service.
+        access (`ResourceAccessService`): Injected access service.
+        storage (`StorageBase`): Injected storage.
+
+    Raises:
+        `HTTPException`: 404 智能体不可见；403 只有读权限；
+            409 发布审批中不允许删除。
+    """
+    # 权限解析：管理员可删任何人的智能体，普通用户限本人可见/可编辑。
+    # **审批待遇不因管理员身份而不同**——能直删的（未上架/驳回）管理员
+    # 一样直删，需要审批的（已上架）管理员一样走删除审批。
+    is_reviewer = await role_store.has_role(user_id, role_store.REVIEWER_ROLE)
+    if is_reviewer:
+        resolved = await _reviewer_resolve_agent(storage, agent_id)
+        if resolved is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Agent '{agent_id}' not found.",
+            )
+        owner_id, _ = resolved
     else:
         owner_id, _ = await access.resolve_for_edit(
             user_id,
             ResourceKind.AGENT,
             agent_id,
         )
-    deleted = await session_service.delete_agent(owner_id, agent_id)
-    if not deleted:
+
+    publish_review = await get_review_record(
+        storage, agent_id, REVIEW_TYPE_PUBLISH,
+    )
+    delete_review = await get_review_record(
+        storage, agent_id, REVIEW_TYPE_DELETE,
+    )
+    in_market = await get_market_entry(storage, agent_id) is not None
+
+    # 名称快照：删除后本体查不到，日志里必须留操作发生时的名字。
+    agent_name = ""
+    try:
+        name_record = await storage.get_agent(owner_id, agent_id)
+        if name_record is not None:
+            agent_name = _agent_name(name_record)
+    except Exception:  # noqa: BLE001 - 名字取不到不影响删除本身
+        logger.warning(
+            "delete_agent: failed to resolve name for %s",
+            agent_id,
+            exc_info=True,
+        )
+    operator = read_operator_identity(request)
+
+    if delete_review is not None and delete_review.status == STATUS_PENDING:
+        return  # 删除审批已在途中，重复点删除幂等
+    if publish_review is not None and publish_review.status == STATUS_PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="智能体正在发布审批中，不能删除。",
+        )
+    if in_market or (
+        publish_review is not None
+        and publish_review.status == STATUS_APPROVED
+    ):
+        from bocomadp.market_audit import log_audit
+
+        applicant = operator.user_name or user_id
+        await upsert_pending_review(
+            storage,
+            agent_id,
+            applicant,
+            review_type=REVIEW_TYPE_DELETE,
+        )
+        chat_concurrency_config.invalidate_approval(agent_id)
+        log_audit(
+            user_id,
+            "request_agent_delete",
+            target=agent_id,
+            detail=f"已上架智能体提交删除审批(owner={owner_id})",
+        )
+        await append_log_safe(
+            storage,
+            operation_type=OP_DELETE,
+            operation_content="提交删除申请",
+            agent_id=agent_id,
+            agent_name=agent_name,
+            login_name=operator.login_name,
+            user_name=operator.user_name,
+            operator_id=user_id,
+        )
+        return
+
+    from bocomadp.market_audit import log_audit
+
+    if not await purge_agent_completely(
+        storage, session_service, agent_id, owner_id,
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Agent '{agent_id}' not found.",
         )
-    # 市场档案级联清理 + 控制台留痕（失败不影响删除主流程）
-    from bocomadp.market_audit import log_audit
-    from bocomadp.market_store import delete_market_entry
-
-    if await delete_market_entry(storage, agent_id):
-        log_audit(
-            user_id,
-            "delete_agent_market",
-            target=agent_id,
-            detail="删除智能体级联清理市场档案",
-        )
-    # 发布审批记录级联清理（防幽灵待办条目）
-    from bocomadp.market_review_store import delete_review_record
-
-    if await delete_review_record(storage, agent_id):
-        log_audit(
-            user_id,
-            "delete_agent_review",
-            target=agent_id,
-            detail="删除智能体级联清理发布审批记录",
-        )
-    # 扩展表（agents_extend）级联清理：不留指向已删智能体的孤儿行
-    # （读侧只在活智能体上查询，孤儿行无害但会一直占着；同步清理比
-    # 依赖启动扫描更及时）。失败同样不影响删除主流程。
-    try:
-        await delete_agent_extend(storage, agent_id)
-    except Exception:  # noqa: BLE001 —— 缓存清理失败不影响删除结果
-        logger.warning(
-            "delete_agent: failed to drop agents_extend row for %s",
-            agent_id,
-            exc_info=True,
-        )
+    log_audit(
+        user_id,
+        "delete_agent",
+        target=agent_id,
+        detail=f"直接删除智能体(owner={owner_id})",
+    )
+    await append_log_safe(
+        storage,
+        operation_type=OP_DELETE,
+        operation_content="直接删除智能体",
+        agent_id=agent_id,
+        agent_name=agent_name,
+        login_name=operator.login_name,
+        user_name=operator.user_name,
+        operator_id=user_id,
+    )
 
 
 # ======================================================================
@@ -1366,6 +1627,8 @@ async def _to_team_view(
         if team.is_self_built(record.id):
             view.parent_agent_id = team.leader_agent_id
             view.is_self_built = True
+    # 创建人姓名 + 更新时间（单条，与列表接口同口径）
+    await _attach_agent_identity(storage, [view])
     # 发布/审批状态附带（单条，与列表接口同口径）
     await _attach_publish_status(storage, [view])
     return view

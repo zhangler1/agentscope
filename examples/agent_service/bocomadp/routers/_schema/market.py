@@ -149,6 +149,13 @@ class MarketPublishStatusView(BaseModel):
     """
 
     agent_id: str = Field(description="智能体 id。")
+    review_type: str = Field(
+        default="publish",
+        description=(
+            "审批类型：publish（发布）/ delete（删除）。审批通过接口"
+            "按此值决定上架还是真删。"
+        ),
+    )
     status: str = Field(
         description=(
             "发布状态：not_submitted / pending / approved / rejected。"
@@ -208,6 +215,13 @@ class MarketReviewItemView(BaseModel):
     """
 
     agent_id: str = Field(description="智能体 id。")
+    review_type: str = Field(
+        default="publish",
+        description=(
+            "审批类型：publish（发布申请）/ delete（删除申请）。同一"
+            "智能体可同时各有一条，前端据此决定审批通过后的动作。"
+        ),
+    )
     name: str = Field(description="智能体名称（agents.payload 实时取）。")
     system_prompt: str = Field(
         default="",

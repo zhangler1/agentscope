@@ -14,7 +14,9 @@
         "skills": [
           {"type": "skillhub", "name": "global:rollback-check-sql"},
           {"type": "uploaded", "name": "我的报表技能"}
-        ]
+        ],
+        "login_name": "zhangsan",
+        "user_name": "张三"
       }
 
   - ``type == "skillhub"``：``name`` 是完整的技能引用 ``namespace:name``
@@ -22,6 +24,8 @@
   - ``type == "uploaded"``：``name`` 是纯名字（用户手动上传的技能，
     建议取 ``SKILL.md`` frontmatter 的 ``name``）；
   - 数组顺序 = 安装顺序；去重键 ``(type, name)``；
+  - ``login_name`` / ``user_name`` 创建人姓名（来自写接口请求头），
+    老智能体没有这两个键时读侧返回空串；
   - 顶层按"扩展位"设计：以后可加 ``mcps`` / ``kb`` 等键而不动表结构。
 
 设计动机：原先"某智能体装了哪些技能"只能进沙箱列举（``list_skills`` 走
@@ -38,7 +42,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
-from sqlalchemy import JSON, DateTime, String
+from sqlalchemy import JSON, DateTime, String, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 logger = logging.getLogger("bocomadp.agents_extend_store")
@@ -678,6 +682,99 @@ async def sync_extend_from_names(
     return True
 
 
+async def get_agent_identity(storage: Any, agent_id: str) -> dict[str, str]:
+    """取创建人姓名；无行 / 老数据缺键都返回空串（不抛错）。"""
+    payload = await get_extend_payload(storage, agent_id)
+    payload = payload or {}
+    return {
+        "login_name": str(payload.get("login_name") or ""),
+        "user_name": str(payload.get("user_name") or ""),
+    }
+
+
+async def batch_get_agent_identity(
+    storage: Any,
+    agent_ids: list[str],
+) -> dict[str, dict[str, str]]:
+    """一次查询批量取创建人姓名（列表接口回填用，避免逐条查库）。
+
+    ``agent_ids`` 去重后按 ``agent_id IN (...)`` 一次查；无行的 id 不出现在
+    结果里（调用方用 ``.get(id)`` 兜底空串）。老数据缺键同样返回空串。
+    """
+    ids = list(dict.fromkeys(agent_ids))
+    if not ids:
+        return {}
+    factory = _session_factory(storage)
+    if factory is None:
+        return {}
+    async with factory() as session:
+        rows = (
+            await session.execute(
+                select(AgentsExtendRow).where(AgentsExtendRow.agent_id.in_(ids)),
+            )
+        ).scalars().all()
+    return {
+        row.agent_id: {
+            "login_name": str((row.payload or {}).get("login_name") or ""),
+            "user_name": str((row.payload or {}).get("user_name") or ""),
+        }
+        for row in rows
+        if isinstance(row.payload, dict)
+    }
+
+
+async def set_agent_identity(
+    storage: Any,
+    agent_id: str,
+    *,
+    login_name: str | None = None,
+    user_name: str | None = None,
+) -> bool:
+    """写创建人姓名到 ``payload`` 顶层（整包替换，不碰 ``skills`` 等键）。
+
+    ``None`` = 不修改该键；空串 = 明确清空；两个都 ``None`` 时不写库。
+    没有行时建一行（``payload`` 至少含 ``skills: []``，与
+    :func:`ensure_agent_extend_row` 的形态一致）。
+    """
+    if login_name is None and user_name is None:
+        return False
+    factory = _session_factory(storage)
+    if factory is None:
+        return False
+    now = _now()
+    async with factory() as session:
+        row = await session.get(AgentsExtendRow, agent_id)
+        payload = (
+            {"skills": []} if row is None else dict(row.payload or {})
+        )
+        changed = row is None
+        for key, value in (
+            ("login_name", login_name),
+            ("user_name", user_name),
+        ):
+            if value is None:
+                continue
+            value = str(value).strip()
+            if payload.get(key, "") != value:
+                payload[key] = value
+                changed = True
+        if changed:
+            if row is None:
+                session.add(
+                    AgentsExtendRow(
+                        agent_id=agent_id,
+                        payload=payload,
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                )
+            else:
+                row.payload = payload
+                row.updated_at = now
+            await session.commit()
+    return changed
+
+
 __all__ = [
     "AgentsExtendRow",
     "SKILL_TYPE_SKILLHUB",
@@ -685,14 +782,17 @@ __all__ = [
     "SKILL_TYPE_UPLOADED",
     "SkillEntry",
     "append_extend_entry",
+    "batch_get_agent_identity",
     "delete_agent_extend",
     "ensure_agent_extend_row",
     "ensure_agents_extend_tables",
     "entry_display_name",
     "entry_names",
+    "get_agent_identity",
     "get_extend_payload",
     "list_agent_skills",
     "remove_extend_entries",
+    "set_agent_identity",
     "set_agent_skills",
     "sync_extend_from_names",
 ]

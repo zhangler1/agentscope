@@ -5,7 +5,8 @@
 ``agents`` 表是全量智能体，``user_id`` 不再承载"平台"语义。名单来源：
 
 - 平台内置智能体：运营手动 INSERT（``agent_id`` 填 ``agents.id``）；
-- 个人智能体：owner 调 publish 插行、unpublish 删行。
+- 个人智能体：owner 发布、审批人通过后插名单行；已上架智能体的删除
+  走删除审批（通过后才真删，见 ``DELETE /agent/{agent_id}``）。
 
 标签即 ``agent_market.tag`` 自由字符串（≤64 字符）：打标内容原样存储，
 无预设清单；空串 = 未打标。打标/撕标**仅限名单内智能体**（不在名单
@@ -19,17 +20,16 @@
 - ``GET  /agent/market/featured``     精选推荐：按实时热度（sessions 会话数）
                                        倒序取前 N，同分按 updated_at 倒序兜底。
 
-上架/审批（**发布走审批流**，approve 后才插名单行，市场查询类接口零变化）：
+上架/审批（发布、删除都走审批流，市场查询类接口零变化）：
 - ``POST /agent/market/{agent_id}/publish``        发布：写审批表 pending（幂等，仅 owner）；
-- ``POST /agent/market/{agent_id}/unpublish``      下架：删市场行 + 清审批记录
-                                                       + 清并发配置（重新上架需重配）；
 - ``GET  /agent/market/reviews``                   审批列表（status 不传 = 全部，仅 reviewer）；
-- ``POST /agent/market/reviews/{id}/approve``      通过：插名单行上架（仅 reviewer）；
+- ``POST /agent/market/reviews/{id}/approve``      通过：按 review_type 上架或真删（仅 reviewer）；
 - ``POST /agent/market/reviews/{id}/reject``       拒绝：带理由（仅 reviewer）；
-- ``GET  /agent/market/reviews/{id}``              审核详情（人人可查）。
+- ``GET  /agent/market/reviews/{id}``              审核详情（按 review_type 取，人人可查）。
 
 审批列表 / 通过 / 拒绝 / 名单写操作统一校 ``reviewer`` 角色，非管理员
-一律 403；publish 仅校 owner，unpublish 与审核详情不做角色校验。
+一律 403；publish 仅校 owner，审核详情不做角色校验。下架入口已移除，
+已上架智能体的删除请走 ``DELETE /agent/{agent_id}`` 提交删除审批。
 
 审批人名单（真源 ``role_store`` 的 roles / user_roles 两表，写操作仅
 reviewer）：
@@ -66,27 +66,40 @@ reviewer）：
 """
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 
 logger = logging.getLogger("bocomadp.market_router")
 
-from agentscope.app.deps import get_current_user_id, get_storage
+from agentscope.app._service import SessionService
+from agentscope.app.deps import (
+    get_current_user_id,
+    get_session_service,
+    get_storage,
+)
 from agentscope.app.storage import StorageBase
 from agentscope.app.storage._sql._tables import AgentRow, SessionRow
 
 from bocomadp import chat_concurrency_config
+from bocomadp.agent_delete_service import purge_agent_completely
+from bocomadp.agent_operation_log_store import (
+    OP_DELETE,
+    OP_PUBLISH,
+    OP_REVIEW,
+    append_log_safe,
+)
 from bocomadp.market_audit import log_audit
+from bocomadp.operator_identity import read_operator_identity
 from bocomadp.market_review_store import (
+    REVIEW_TYPE_DELETE,
+    REVIEW_TYPE_PUBLISH,
     STATUS_APPROVED,
     STATUS_PENDING,
     STATUS_REJECTED,
     count_reviews_by_status,
     decide_review,
-    delete_review_record,
     get_review_record,
     list_reviews,
-    list_reviews_by_status,
     upsert_pending_review,
 )
 from bocomadp.market_reviewers import effective_reviewers, is_reviewer
@@ -145,6 +158,16 @@ async def _find_agent_row(
                 select(AgentRow).where(AgentRow.id == agent_id),
             )
         ).scalars().first()
+
+
+def _agent_name_snapshot(row: AgentRow | None) -> str:
+    """名称快照（agents.payload.data.name）；真删后日志仍能显示名字。"""
+    data = (
+        row.payload.get("data", {})
+        if row is not None and isinstance(row.payload, dict)
+        else {}
+    )
+    return str(data.get("name", ""))
 
 
 async def _market_agent_rows(storage: StorageBase) -> list[AgentRow]:
@@ -610,8 +633,8 @@ async def delete_market_agent(
 ) -> None:
     """撕标：把标签真正撕掉（``tag`` 置空 = 未打标）。
 
-    纯标签操作，**不影响市场名单本身**（把智能体移出市场走
-    ``POST /agent/market/{agent_id}/unpublish``）。智能体本体不动；
+    纯标签操作，**不影响市场名单本身**（已上架智能体的删除走
+    ``DELETE /agent/{agent_id}`` 删除审批）。智能体本体不动；
     幂等：重复调用效果一致。不在市场名单内 404。
     """
     await _require_market_agent(storage, agent_id)
@@ -625,7 +648,7 @@ async def delete_market_agent(
 
 
 # ---------------------------------------------------------------------------
-# 上架/下架管理（publish 仅 owner；unpublish 不做角色校验）
+# 发布管理（publish 仅 owner；删除走 /agent 接口的删除审批）
 # ---------------------------------------------------------------------------
 
 
@@ -636,7 +659,7 @@ def _publish_guard(
 ) -> None:
     """发布的 owner 前置校验，失败直接抛 HTTPException。
 
-    仅 publish 调用（unpublish 不做角色/归属校验）；非 owner
+    仅 publish 调用；非 owner
     （X-User-ID ≠ agents.user_id）→ 403。
     """
     if record.user_id != user_id:
@@ -654,6 +677,7 @@ def _publish_guard(
 async def publish_market_agent(
     agent_id: str,
     body: MarketPublishRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> MarketPublishStatusView:
@@ -684,6 +708,16 @@ async def publish_market_agent(
         )
     _publish_guard(agent_id, record, user_id)
 
+    # 连点去重：已在 pending 的重复提交（前端连点、或改完表单再点一次）
+    # 不重复记日志；只有"新提交 / 重新提交"（无记录或上一条已不是 pending）
+    # 才记一条，避免刷出大量无效日志。
+    prior_review = await get_review_record(
+        storage, agent_id, REVIEW_TYPE_PUBLISH,
+    )
+    is_new_submit = (
+        prior_review is None or prior_review.status != STATUS_PENDING
+    )
+
     existing = await get_market_entry(storage, agent_id)
     if existing is not None:
         # 已在市场：重新发布 = 先下架（市场行移除），再进审批 pending，
@@ -706,6 +740,7 @@ async def publish_market_agent(
             "tag": (body.tag or "").strip(),
             "description": body.description.strip(),
         },
+        review_type=REVIEW_TYPE_PUBLISH,
     )
     chat_concurrency_config.invalidate_approval(agent_id)
     log_audit(
@@ -714,61 +749,19 @@ async def publish_market_agent(
         target=agent_id,
         detail="提交发布申请（进入审批 pending）",
     )
+    operator = read_operator_identity(request)
+    if is_new_submit:
+        await append_log_safe(
+            storage,
+            operation_type=OP_PUBLISH,
+            operation_content="提交发布申请",
+            agent_id=agent_id,
+            agent_name=_agent_name_snapshot(record),
+            login_name=operator.login_name,
+            user_name=operator.user_name,
+            operator_id=user_id,
+        )
     return MarketPublishStatusView(**review.model_dump())
-
-
-@market_router.post(
-    "/{agent_id}/unpublish",
-    status_code=status.HTTP_204_NO_CONTENT,
-    summary="下架/撤回（不做角色校验，任何登录用户可操作）",
-)
-async def unpublish_market_agent(
-    agent_id: str,
-    user_id: str = Depends(get_current_user_id),
-    storage: StorageBase = Depends(get_storage),
-) -> None:
-    """下架 = 移出市场（若有）+ 清审批记录 + 清并发配置，一条接口全覆盖：
-
-    - pending：撤回申请（删审批行，回到"未提交"）；
-    - approved：从市场下架（删 ``agent_market`` 行，**标签随行消失**，
-      重新发布需重走审批、重打标签）——创建者的 ``/agent/owned``
-      列表里状态自动回落为 ``not_submitted``（待发布）；
-    - rejected：清掉拒绝记录（改完直接重新 publish）；
-    - 并发配置（PG 真源 + 运行时热层 + 审核状态便签）同步清空，
-      重新审核上架后需管理员重新配置，旧上限不会自动恢复；
-    - 幂等：什么都没有也 204。
-
-    本接口不做角色/归属校验：任何登录用户（带 X-User-ID）都可下架/
-    撤回，包括非 owner 撤别人的待审申请；操作人记入审计日志留痕。
-    智能体不存在 404。清配置失败只告警，不阻断下架（下架后闸机按
-    未过审强制 1 路，残留配置不生效）。审批与名单管理接口另有
-    ``reviewer`` 角色门禁。
-    """
-    record = await _find_agent_row(storage, agent_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"智能体不存在: {agent_id}",
-        )
-
-    await delete_review_record(storage, agent_id)
-    await delete_market_entry(storage, agent_id)
-    try:
-        await chat_concurrency_config.clear_agent_config(agent_id)
-    except Exception as e:  # noqa: BLE001 — 清配置失败不阻断下架
-        logger.warning(
-            "unpublish: clear chat concurrency config failed for %s: %s: %s",
-            agent_id, type(e).__name__, e,
-        )
-    log_audit(
-        user_id,
-        "unpublish_agent_market",
-        target=agent_id,
-        detail=(
-            f"下架/撤回发布（删市场行 + 清审批记录 + 清并发配置），"
-            f"owner={record.user_id}"
-        ),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +770,16 @@ async def unpublish_market_agent(
 # GET /agent/（publish_status / publish_info / review_reason / reviewer /
 # reviewed_at），审核人视角走 GET /agent/market/reviews/{agent_id}。
 # ---------------------------------------------------------------------------
+
+
+def _check_review_type_query(review_type: str) -> str:
+    """审批类型 query 参数校验；非法值 422（不进 store 的 ValueError）。"""
+    if review_type not in (REVIEW_TYPE_PUBLISH, REVIEW_TYPE_DELETE):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="review_type 仅支持 publish / delete。",
+        )
+    return review_type
 
 
 async def _require_reviewer(user_id: str) -> None:
@@ -893,6 +896,7 @@ async def list_market_reviews(
         items.append(
             MarketReviewItemView(
                 agent_id=e.agent_id,
+                review_type=e.review_type,
                 name=name,
                 system_prompt=str(data.get("system_prompt", "")),
                 applicant=e.applicant,
@@ -919,8 +923,9 @@ async def list_market_reviews(
     counts = await count_reviews_by_status(storage)
     total = len(items)
     start = (page_num - 1) * page_size
+    page_items = items[start : start + page_size]
     return MarketReviewListResponse(
-        reviews=items[start : start + page_size],
+        reviews=page_items,
         total=total,
         status_counts={
             **counts,
@@ -936,6 +941,10 @@ async def list_market_reviews(
 )
 async def get_market_review_detail(
     agent_id: str,
+    review_type: str = Query(
+        default=REVIEW_TYPE_PUBLISH,
+        description="审批类型：publish（默认）/ delete。",
+    ),
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> MarketReviewItemView:
@@ -950,8 +959,10 @@ async def get_market_review_detail(
 
     待审核（pending）时审核概况字段为空串/null。无审批记录 404；
     本接口为查询接口，不做角色校验（带 X-User-ID 即可）。
+    ``review_type=delete`` 查删除审批（同一智能体两类审批互不覆盖）。
     """
-    review = await get_review_record(storage, agent_id)
+    review_type = _check_review_type_query(review_type)
+    review = await get_review_record(storage, agent_id, review_type)
     if review is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -965,6 +976,7 @@ async def get_market_review_detail(
     )
     return MarketReviewItemView(
         agent_id=review.agent_id,
+        review_type=review.review_type,
         name=str(data.get("name", "")),
         system_prompt=str(data.get("system_prompt", "")),
         applicant=review.applicant,
@@ -988,20 +1000,27 @@ async def get_market_review_detail(
 )
 async def approve_market_review(
     agent_id: str,
+    request: Request,
     body: MarketApproveRequest | None = None,
+    review_type: str = Query(
+        default=REVIEW_TYPE_PUBLISH,
+        description="审批类型：publish（默认，审批通过后上架）/ delete（审批通过后真删）。",
+    ),
     user_id: str = Depends(get_current_user_id),
+    session_service: SessionService = Depends(get_session_service),
     storage: StorageBase = Depends(get_storage),
 ) -> MarketPublishStatusView:
-    """通过发布申请：审批记录置 approved，**同时插 ``agent_market``
-    名单行**（有行 = 在市场）——从这一刻起智能体出现在市场列表/精选。
+    """审批通过：按 ``review_type`` 分流。
 
-    ``reason`` 是**选填的审批意见**（通过可不填或写审批说明），落库到
-    reason 字段——approved 状态下 reason 存审批意见而非拒绝理由，
-    详情接口原样返回，前端按状态区分文案。
+    - ``publish``：审批记录置 approved + 插 ``agent_market`` 名单行
+      （有行 = 在市场），智能体出现在市场列表/精选；
+    - ``delete``：审批记录置 approved 后**真删智能体**（现有级联全套：
+      会话、市场行、两类审批行、扩展表），删完不留痕迹。
 
-    仅 pending 状态可审批（已办结 409）；智能体不存在 404。
-    审批自己的申请允许，靠审计日志留痕。
+    ``reason`` 是选填的审批意见，落库到 reason 字段。仅 pending 可审批
+    （已办结 409）；智能体不存在 404；审批自己的申请允许，审计留痕。
     """
+    review_type = _check_review_type_query(review_type)
     await _require_reviewer(user_id)
     approve_reason = (body.reason or "").strip() if body is not None else ""
     record = await _find_agent_row(storage, agent_id)
@@ -1010,24 +1029,71 @@ async def approve_market_review(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"智能体不存在: {agent_id}",
         )
+    agent_name_snap = _agent_name_snapshot(record)
+    operator = read_operator_identity(request)
     review = await decide_review(
         storage,
         agent_id,
         status=STATUS_APPROVED,
         reviewer=user_id,
         reason=approve_reason,
+        review_type=review_type,
     )
     if review is None:
-        existing = await get_review_record(storage, agent_id)
+        existing = await get_review_record(storage, agent_id, review_type)
         if existing is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"该智能体没有发布申请记录: {agent_id}",
+                detail=f"该智能体没有{review_type}申请记录: {agent_id}",
             )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"该申请已办结（{existing.status}），仅待审批可操作。",
         )
+
+    if review_type == REVIEW_TYPE_DELETE:
+        purged = await purge_agent_completely(
+            storage, session_service, agent_id, record.user_id,
+        )
+        chat_concurrency_config.invalidate_approval(agent_id)
+        log_audit(
+            user_id,
+            "approve_agent_delete",
+            target=agent_id,
+            detail=(
+                f"审批通过删除申请，智能体{'已真删' if purged else '未找到、未真删'}，"
+                f"申请人={review.applicant}"
+                + (f"，审批意见={approve_reason}" if approve_reason else "")
+            ),
+        )
+        await append_log_safe(
+            storage,
+            operation_type=OP_REVIEW,
+            operation_content=(
+                f"同意删除申请，申请人={review.applicant}"
+                + (f"，审批意见={approve_reason}" if approve_reason else "")
+            ),
+            agent_id=agent_id,
+            agent_name=agent_name_snap,
+            login_name=operator.login_name,
+            user_name=operator.user_name,
+            operator_id=user_id,
+        )
+        await append_log_safe(
+            storage,
+            operation_type=OP_DELETE,
+            operation_content=(
+                "审批通过后真删智能体"
+                if purged
+                else "审批通过删除申请，但智能体未找到、未真删"
+            ),
+            agent_id=agent_id,
+            agent_name=agent_name_snap,
+            login_name=operator.login_name,
+            user_name=operator.user_name,
+            operator_id=user_id,
+        )
+        return MarketPublishStatusView(**review.model_dump())
 
     # 上架：插市场名单行（幂等——运营手动 INSERT 过则不重复插），
     # 发布档案（部门/系统/说明）随行复制；业务条线即 tag，走既有
@@ -1053,6 +1119,19 @@ async def approve_market_review(
             + (f"，审批意见={approve_reason}" if approve_reason else "")
         ),
     )
+    await append_log_safe(
+        storage,
+        operation_type=OP_REVIEW,
+        operation_content=(
+            f"同意发布申请，申请人={review.applicant}"
+            + (f"，审批意见={approve_reason}" if approve_reason else "")
+        ),
+        agent_id=agent_id,
+        agent_name=agent_name_snap,
+        login_name=operator.login_name,
+        user_name=operator.user_name,
+        operator_id=user_id,
+    )
     return MarketPublishStatusView(**review.model_dump())
 
 
@@ -1064,6 +1143,11 @@ async def approve_market_review(
 async def reject_market_review(
     agent_id: str,
     body: MarketRejectRequest,
+    request: Request,
+    review_type: str = Query(
+        default=REVIEW_TYPE_PUBLISH,
+        description="审批类型：publish（默认）/ delete；驳回删除申请后智能体保留。",
+    ),
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> MarketPublishStatusView:
@@ -1072,8 +1156,10 @@ async def reject_market_review(
     重新 publish（旧结论被清空，回到 pending）。
 
     仅 pending 状态可审批（已办结 409）；不存在 404；非 reviewer 角色 403；
-    理由必填 1~200 字符（422）。
+    理由必填 1~200 字符（422）。``review_type=delete`` 驳回删除申请，
+    智能体原样保留，不触发任何真删。
     """
+    review_type = _check_review_type_query(review_type)
     await _require_reviewer(user_id)
     record = await _find_agent_row(storage, agent_id)
     if record is None:
@@ -1087,19 +1173,22 @@ async def reject_market_review(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="拒绝理由不能为空。",
         )
+    agent_name_snap = _agent_name_snapshot(record)
+    operator = read_operator_identity(request)
     review = await decide_review(
         storage,
         agent_id,
         status=STATUS_REJECTED,
         reviewer=user_id,
         reason=reason,
+        review_type=review_type,
     )
     if review is None:
-        existing = await get_review_record(storage, agent_id)
+        existing = await get_review_record(storage, agent_id, review_type)
         if existing is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"该智能体没有发布申请记录: {agent_id}",
+                detail=f"该智能体没有{review_type}申请记录: {agent_id}",
             )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1108,9 +1197,21 @@ async def reject_market_review(
     chat_concurrency_config.invalidate_approval(agent_id)
     log_audit(
         user_id,
-        "reject_agent_publish",
+        f"reject_agent_{review_type}",
         target=agent_id,
-        detail=f"审批拒绝，申请人={review.applicant}，理由={reason}",
+        detail=f"审批拒绝{review_type}申请，申请人={review.applicant}，理由={reason}",
+    )
+    await append_log_safe(
+        storage,
+        operation_type=OP_REVIEW,
+        operation_content=(
+            f"驳回{review_type}申请，申请人={review.applicant}，理由={reason}"
+        ),
+        agent_id=agent_id,
+        agent_name=agent_name_snap,
+        login_name=operator.login_name,
+        user_name=operator.user_name,
+        operator_id=user_id,
     )
     return MarketPublishStatusView(**review.model_dump())
 

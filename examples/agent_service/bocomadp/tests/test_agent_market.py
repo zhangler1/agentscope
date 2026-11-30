@@ -14,10 +14,9 @@
    - tag 筛选：未打标 tag=''（空串）；
 3. GET /agent/market/featured —— 精选推荐（实时聚合 sessions）：
    - 按会话数倒序取前 N；0 热度是合法状态，不过滤；
-4. POST /agent/market/{agent_id}/publish|unpublish —— 发布走审批流：
+4. POST /agent/market/{agent_id}/publish —— 发布走审批流：
    - publish = 写审批表 pending（幂等，**不再直接上架**，仅 owner）；
-     approve 后才插名单行；unpublish = 删市场行 + 清审批记录
-     + 清并发配置，幂等，不做角色校验；
+     approve 后才插名单行；下架入口已移除；
    - 智能体不存在 404；
 5. PUT/DELETE /agent/market/{agent_id} —— 标签管理（全开放无权限
    门槛，**仅市场名单内智能体可打标**；撕标 = tag 置空）；
@@ -637,10 +636,14 @@ def test_delete_agent_cascades_market_entry(client, market_ids):
     )
     assert before is not None and before.tag == "待删标签"
 
-    # 删除智能体（X-User-ID 必须是拥有者 default）
+    # 已上架：先写删除审批，审批通过后才会真删
     assert client.delete(
         f"/agent/{platform_user}", headers=HDR_ADMIN,
     ).status_code == 204
+    assert client.post(
+        f"/agent/market/reviews/{platform_user}/approve",
+        params={"review_type": "delete"}, headers=HDR_REVIEWER,
+    ).status_code == 200
 
     # 级联清理生效：名单行没了
     after = _run(
@@ -652,15 +655,15 @@ def test_delete_agent_cascades_market_entry(client, market_ids):
 
 
 # ---------------------------------------------------------------------------
-# 7) 上架管理：publish = 插行 / unpublish = 删行（仅 owner）
+# 7) 上架管理：publish = 写审批（仅 owner）；删除走审批
 # ---------------------------------------------------------------------------
 
 
-def test_publish_unpublish_flow(client, market_ids):
-    """个人智能体全流程：发布（pending）→ 审批通过上架 → 打标 → 撤回。
+def test_publish_approval_flow(client, market_ids):
+    """个人智能体全流程：发布（pending）→ 审批通过上架 → 打标 → 申请删除。
 
-    新口径：publish **不再直接上架**，写审批表 pending；审批人 approve
-    后才插名单行。撤回 = 删市场行 + 清审批记录（标签随行消失）。
+    publish **不再直接上架**，写审批表 pending；审批人 approve 后才
+    插名单行；下架入口已移除，已上架删除走删除审批。
     """
     _, _, other_id = market_ids
     storage = client.app.state.storage
@@ -702,22 +705,14 @@ def test_publish_unpublish_flow(client, market_ids):
     resp = client.get("/agent/market", params={"tag": "数据分析"})
     assert [a["id"] for a in resp.json()["agents"]] == [other_id]
 
-    # owner 撤回 → 204，名单行删除（标签随行消失）
-    resp = client.post(f"/agent/market/{other_id}/unpublish", headers=HDR_ALICE)
+    # 已上架提交删除 → 204，只写 delete 审批，智能体本体和名单行仍在
+    resp = client.delete(f"/agent/{other_id}", headers=HDR_ALICE)
     assert resp.status_code == 204
-
-    resp = client.get("/agent/market")
-    assert other_id not in {a["id"] for a in resp.json()["agents"]}
-    entry = _run(market_store.get_market_entry(storage, other_id))
-    assert entry is None
-    # 审批记录也被级联清掉（回到"未提交"）
-    review = _run(market_review_store.get_review_record(storage, other_id))
-    assert review is None
-
-    # 幂等：重复撤回仍 204
-    assert client.post(
-        f"/agent/market/{other_id}/unpublish", headers=HDR_ALICE,
-    ).status_code == 204
+    review = _run(market_review_store.get_review_record(
+        storage, other_id, market_review_store.REVIEW_TYPE_DELETE,
+    ))
+    assert review is not None and review.status == "pending"
+    assert other_id in {a["id"] for a in client.get("/agent/market").json()["agents"]}
 
     # 重新发布：回到 pending（重新走审批）
     resp = client.post(f"/agent/market/{other_id}/publish", json=_PUB_BODY, headers=HDR_ALICE)
@@ -725,39 +720,35 @@ def test_publish_unpublish_flow(client, market_ids):
     assert resp.json()["status"] == "pending"
 
 
-def test_unpublish_clears_chat_concurrency_config(client):
-    """下架 = 退回待发布：并发配置同步清空，重新上架需管理员重配。"""
-    agent_id = _create(client, HDR_ALICE, name="待下架智能体")
+def test_delete_approval_purge_clears_chat_concurrency_config(client):
+    """删除审批通过后真删：并发配置同步清空；提交审批阶段不清。"""
+    agent_id = _create(client, HDR_ALICE, name="待删除智能体")
     _publish_and_decide(client, agent_id, HDR_ALICE, "approve")
     cleared = client.app.state.cleared_config_agents
     cleared.clear()
 
-    resp = client.post(
-        f"/agent/market/{agent_id}/unpublish", headers=HDR_ALICE,
-    )
-    assert resp.status_code == 204
+    assert client.delete(
+        f"/agent/{agent_id}", headers=HDR_ALICE,
+    ).status_code == 204
+    assert cleared == []
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/approve",
+        params={"review_type": "delete"}, headers=HDR_REVIEWER,
+    ).status_code == 200
     assert cleared == [agent_id]
+    assert agent_id not in {
+        a["id"]
+        for a in client.get("/agent/owned", headers=HDR_ALICE).json()["agents"]
+    }
 
-    # 状态自动回落 not_submitted（无名单行、无审批记录）
-    resp = client.get("/agent/owned", headers=HDR_ALICE)
-    by_id = {a["id"]: a for a in resp.json()["agents"]}
-    assert by_id[agent_id]["publish_status"] == "not_submitted"
 
-
-def test_unpublish_idempotent_config_clear_and_failure_is_nonblocking(
-    client, monkeypatch,
-):
-    """重复下架仍 204（清配置幂等）；清配置失败只告警、不阻断下架。"""
-    agent_id = _create(client, HDR_ALICE, name="重复下架智能体")
+def test_purge_config_clear_failure_is_nonblocking(client, monkeypatch):
+    """真删时清并发配置失败只告警、不阻断删除。"""
+    agent_id = _create(client, HDR_ALICE, name="清配置失败智能体")
     _publish_and_decide(client, agent_id, HDR_ALICE, "approve")
-    cleared = client.app.state.cleared_config_agents
-    cleared.clear()
-
-    for _ in range(2):
-        assert client.post(
-            f"/agent/market/{agent_id}/unpublish", headers=HDR_ALICE,
-        ).status_code == 204
-    assert cleared == [agent_id, agent_id]
+    assert client.delete(
+        f"/agent/{agent_id}", headers=HDR_ALICE,
+    ).status_code == 204
 
     async def _broken(agent_id: str) -> None:
         raise RuntimeError("db down")
@@ -766,14 +757,17 @@ def test_unpublish_idempotent_config_clear_and_failure_is_nonblocking(
         chat_concurrency_config, "clear_agent_config", _broken,
     )
     assert client.post(
-        f"/agent/market/{agent_id}/unpublish", headers=HDR_ALICE,
-    ).status_code == 204
+        f"/agent/market/reviews/{agent_id}/approve",
+        params={"review_type": "delete"}, headers=HDR_REVIEWER,
+    ).status_code == 200
+    assert agent_id not in {
+        a["id"]
+        for a in client.get("/agent/owned", headers=HDR_ALICE).json()["agents"]
+    }
 
 
 def test_publish_owner_only(client, market_ids):
-    """发布仍锁 owner（别人的 X-User-ID 一律 403）；
-    **下架/撤回全放开**：非 owner 可撤别人的 pending 申请。
-    """
+    """发布仍锁 owner；下架入口已移除（404），发布中不可删（409）。"""
     _, _, other_id = market_ids
 
     # 未发布时别人不能替 alice 发布
@@ -781,20 +775,23 @@ def test_publish_owner_only(client, market_ids):
         f"/agent/market/{other_id}/publish", json=_PUB_BODY, headers=HDR_USER,
     ).status_code == 403
 
-    # alice 发布（pending）后，别人可以撤回（市场操作人人有权限）
+    # alice 发布（pending）后：下架路由消失，删除被发布审批挡住
     assert client.post(
         f"/agent/market/{other_id}/publish", json=_PUB_BODY, headers=HDR_ALICE,
     ).status_code == 200
     assert client.post(
         f"/agent/market/{other_id}/unpublish", headers=HDR_USER,
-    ).status_code == 204
-    # 撤回生效：审批记录被清掉，市场里没有
+    ).status_code == 404
+    assert client.delete(
+        f"/agent/{other_id}", headers=HDR_ALICE,
+    ).status_code == 409
     review = _run(
         market_review_store.get_review_record(
             client.app.state.storage, other_id,
+            market_review_store.REVIEW_TYPE_PUBLISH,
         ),
     )
-    assert review is None
+    assert review is not None and review.status == "pending"
     assert other_id not in {
         a["id"] for a in client.get("/agent/market").json()["agents"]
     }
@@ -821,24 +818,30 @@ def test_publish_guard_rules(client, market_ids):
     assert client.get("/agent/market").json()["total"] == 1
     review = _run(market_review_store.get_review_record(
         client.app.state.storage, platform_user,
+        market_review_store.REVIEW_TYPE_PUBLISH,
     ))
     assert review is not None and review.status == "pending"
 
-    # 不存在：404
+    # 不存在：404；下架路由已移除：404
     assert client.post(
         "/agent/market/no-such-agent/publish", json=_PUB_BODY, headers=HDR_ALICE,
     ).status_code == 404
     assert client.post(
         "/agent/market/no-such-agent/unpublish", headers=HDR_ALICE,
     ).status_code == 404
+    assert client.post(
+        f"/agent/market/{platform_user}/unpublish", headers=HDR_ALICE,
+    ).status_code == 404
 
-    # 非 owner 下架：全放开，204（市场行被删，unpublish 幂等）
-    assert client.post(
-        f"/agent/market/{platform_user}/unpublish", headers=HDR_ALICE,
-    ).status_code == 204
-    assert client.post(
-        f"/agent/market/{platform_user}/unpublish", headers=HDR_ALICE,
-    ).status_code == 204
+    # 重发已先下架 + publish pending：此时删除被 409 挡住
+    assert client.delete(
+        f"/agent/{platform_user}", headers=HDR_ADMIN,
+    ).status_code == 409
+    review = _run(market_review_store.get_review_record(
+        client.app.state.storage, platform_user,
+        market_review_store.REVIEW_TYPE_PUBLISH,
+    ))
+    assert review is not None and review.status == "pending"
     assert platform_user not in {
         a["id"] for a in client.get("/agent/market").json()["agents"]
     }
@@ -878,7 +881,9 @@ def test_republish_approved_agent_takes_down_then_pending(client, market_ids):
         a["id"] for a in client.get("/agent/market").json()["agents"]
     }
     # 审批记录回到 pending，旧结论（reason / reviewer）清空
-    review = _run(market_review_store.get_review_record(storage, platform_user))
+    review = _run(market_review_store.get_review_record(
+        storage, platform_user, market_review_store.REVIEW_TYPE_PUBLISH,
+    ))
     assert review is not None
     assert review.status == "pending"
     assert review.reason == ""
@@ -1128,10 +1133,13 @@ def test_agent_list_carries_publish_status(client):
     by_id = {a["id"]: a for a in resp.json()["agents"]}
     assert by_id[published]["publish_status"] == "approved"
 
-    # 非 owner 下架（人人可操作）→ 回落 not_submitted（待发布）
+    # 下架入口已移除；已上架删除走审批，智能体本体与发布状态都不变
     assert client.post(
         f"/agent/market/{published}/unpublish", headers=HDR_USER,
+    ).status_code == 404
+    assert client.delete(
+        f"/agent/{published}", headers=HDR_ALICE,
     ).status_code == 204
     resp = client.get("/agent/", params={"pageSize": 50}, headers=HDR_ALICE)
     by_id = {a["id"]: a for a in resp.json()["agents"]}
-    assert by_id[published]["publish_status"] == "not_submitted"
+    assert by_id[published]["publish_status"] == "approved"

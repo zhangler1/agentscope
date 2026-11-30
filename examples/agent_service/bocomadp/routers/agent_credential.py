@@ -131,6 +131,19 @@ async def get_agent_credential_id(agent_id: str) -> str | None:
     return row["credential_id"] if row is not None else None
 
 
+async def delete_agent_credential_row(agent_id: str) -> bool:
+    """删除绑定行；返回是否删到。"""
+    from sqlalchemy import text
+
+    engine = await _get_engine()
+    async with engine.begin() as conn:
+        result = await conn.execute(
+            text(f"DELETE FROM {_TABLE} WHERE agent_id = :agent_id"),
+            {"agent_id": agent_id},
+        )
+    return bool(result.rowcount)
+
+
 # ---------------------------------------------------------------------------
 # Schema
 # ---------------------------------------------------------------------------
@@ -321,15 +334,7 @@ async def delete_agent_credential(
     user_id: str = Depends(get_current_user_id),
 ) -> dict:
     """删除绑定；不存在 → 404。"""
-    from sqlalchemy import text
-
-    engine = await _get_engine()
-    async with engine.begin() as conn:
-        result = await conn.execute(
-            text(f"DELETE FROM {_TABLE} WHERE agent_id = :agent_id"),
-            {"agent_id": agent_id},
-        )
-    if not result.rowcount:
+    if not await delete_agent_credential_row(agent_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Agent credential binding for {agent_id!r} not found.",
@@ -343,4 +348,8 @@ async def delete_agent_credential(
     return {"deleted": True, "agent_id": agent_id}
 
 
-__all__ = ["agent_credential_router", "get_agent_credential_id"]
+__all__ = [
+    "agent_credential_router",
+    "delete_agent_credential_row",
+    "get_agent_credential_id",
+]

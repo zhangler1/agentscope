@@ -114,6 +114,25 @@ class UpdateAgentRequest(BaseModel):
         ),
     )
 
+    login_name: str | None = Field(
+        default=None,
+        max_length=255,
+        description=(
+            "创建人登录名——仅用于给存量老智能体补录创建人。"
+            "只在该智能体当前没有创建人（列表里 login_name 为空）时"
+            "写入；已有创建人则忽略（不覆盖、不报错）。"
+            "普通编辑不要传这两个字段：编辑不读请求头里的身份，"
+            "避免管理员编辑他人智能体时把创建人改成自己。"
+        ),
+    )
+    user_name: str | None = Field(
+        default=None,
+        max_length=255,
+        description=(
+            "创建人中文姓名——同 login_name：只补空、不覆盖，"
+            "仅供存量老智能体补录创建人。"
+        ),
+    )
 
 class PublishInfoView(BaseModel):
     """发布档案（用户点发布时填的表单原值）。
@@ -205,6 +224,29 @@ class TeamAgentView(AgentView):
             "未通过发布审批 / 已过审但无显式配置 / 审批状态不可用，均为 1；"
             "已过审则按 PUT /agents/chat-concurrency 的配置值原样展示"
             "（显式配 0 = 不限，也展示 0）。"
+        ),
+    )
+    login_name: str = Field(
+        default="",
+        description=(
+            "创建人登录名（创建时取 login_name 请求头，或用 PATCH body "
+            "的 login_name 补录空值；落在 agents_extend.payload 顶层键）；"
+            "老数据没传过为空串。"
+        ),
+    )
+    user_name: str = Field(
+        default="",
+        description=(
+            "创建人中文姓名（创建时取 user_name 请求头，或用 PATCH body "
+            "的 user_name 补录空值；落在 agents_extend.payload 顶层键）；"
+            "老数据没传过为空串。"
+        ),
+    )
+    update_time: datetime | None = Field(
+        default=None,
+        description=(
+            "最后更新时间，与 ``updated_at`` 同值（复用框架 "
+            "agents.updated_at，PATCH 时自动写），不新增表列。"
         ),
     )
 
