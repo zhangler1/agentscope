@@ -103,6 +103,7 @@ from bocomadp.routers.agent_cross_search_config import agent_cross_search_config
 from bocomadp.routers.agent_cross_search_refs import agent_cross_search_refs_router
 from bocomadp.routers.user_info import user_info_router
 from bocomadp.routers.agent import agent_router
+from bocomadp.routers.agent_report import agent_report_router
 from bocomadp.agent_list_sort import patch_agent_list_sort
 from bocomadp.open_agent_access import (
     patch_open_agent_access,
@@ -1085,6 +1086,10 @@ async def _lifespan_with_builtin_agents(app):
         from bocomadp import agents_extend_store
 
         await agents_extend_store.ensure_agents_extend_tables(storage)
+        # 操作日志表（新增/删除/发布/审批四类）：自建表模式。
+        from bocomadp import agent_operation_log_store
+
+        await agent_operation_log_store.ensure_operation_log_tables(storage)
         # 池并发配置：PG 真源回填 Redis（Redis 重启/清空后 per-agent 配置不丢）
         try:
             from bocomadp.pool_config import sync_all_to_redis
@@ -1245,6 +1250,8 @@ app.router.routes[:] = [
     r for r in app.router.routes if not _is_framework_agent_route(r)
 ]
 app.include_router(agent_router)
+# 智能体报表（总览 + 按天，只读统计，不写任何表）
+app.include_router(agent_report_router)
 # 会话记忆能力装配：/memory/config 路由 + lifespan 启停（SDK client /
 # ensure_ready 建表 / 静默扫描器）。删除 agent 后的记忆清理已由
 # _BuiltinAgentStorageProxy.delete_agent 统一调用 cleanup_agent_memory，

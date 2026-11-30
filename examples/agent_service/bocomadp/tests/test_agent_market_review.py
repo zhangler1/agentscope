@@ -495,22 +495,27 @@ def test_reviewer_can_review_own_application(client):
     }
 
 
-def test_unpublish_pending_withdraws_application(client):
-    """pending 状态 unpublish = 撤回申请（审批行删除，回未提交）。"""
+def test_pending_agent_cannot_be_deleted(client):
+    """下架入口 404；发布审批中的智能体不能删（409），审批行保留。"""
     agent_id = _create(client, HDR_ALICE, "撤回申请")
     _publish(client, HDR_ALICE, agent_id)
 
     assert client.post(
         f"/agent/market/{agent_id}/unpublish", headers=HDR_ALICE,
-    ).status_code == 204
+    ).status_code == 404
+    assert client.delete(
+        f"/agent/{agent_id}", headers=HDR_ALICE,
+    ).status_code == 409
     review = _run(
-        market_review_store.get_review_record(client.app.state.storage, agent_id),
+        market_review_store.get_review_record(
+            client.app.state.storage, agent_id,
+            market_review_store.REVIEW_TYPE_PUBLISH,
+        ),
     )
-    assert review is None
+    assert review is not None and review.status == "pending"
     listed = client.get("/agent/", headers=HDR_ALICE).json()
     item = next(a for a in listed["agents"] if a["id"] == agent_id)
-    assert item["publish_status"] == "not_submitted"
-    assert item["review_reason"] is None
+    assert item["publish_status"] == "pending"
 
 
 # ---------------------------------------------------------------------------
@@ -663,9 +668,13 @@ def test_owned_carries_publish_status(client):
 
 
 def test_delete_agent_cascades_review_record(client):
-    """删智能体 → pending 审批行跟着删（审批列表不出现幽灵条目）。"""
+    """驳回态直删 → 审批行跟着删（审批列表不出现幽灵条目）。"""
     agent_id = _create(client, HDR_ALICE, "待删")
     _publish(client, HDR_ALICE, agent_id)
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/reject",
+        json={"reason": "改完再发"}, headers=HDR_REVIEWER,
+    ).status_code == 200
     assert client.get(
         "/agent/market/reviews", headers=HDR_REVIEWER,
     ).json()["total"] == 1
@@ -673,9 +682,160 @@ def test_delete_agent_cascades_review_record(client):
     assert client.delete(f"/agent/{agent_id}", headers=HDR_ALICE).status_code == 204
 
     review = _run(
-        market_review_store.get_review_record(client.app.state.storage, agent_id),
+        market_review_store.get_review_record(
+            client.app.state.storage, agent_id,
+            market_review_store.REVIEW_TYPE_PUBLISH,
+        ),
     )
     assert review is None
     assert client.get(
         "/agent/market/reviews", headers=HDR_REVIEWER,
     ).json()["total"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 6) 阶段3：删除门禁 + 删除审批
+# ---------------------------------------------------------------------------
+
+
+def test_not_submitted_agent_deletes_directly(client):
+    """未提交过发布 → DELETE 直删，不留审批痕迹。"""
+    agent_id = _create(client, HDR_ALICE, "未提交直删")
+    assert client.delete(
+        f"/agent/{agent_id}", headers=HDR_ALICE,
+    ).status_code == 204
+    assert agent_id not in {
+        a["id"]
+        for a in client.get("/agent/owned", headers=HDR_ALICE).json()["agents"]
+    }
+
+
+def test_approved_agent_delete_approval_full_flow(client):
+    """已上架 → 删除审批 pending → 列表/详情带类型 → 通过才真删。"""
+    agent_id = _create(client, HDR_ALICE, "上架待删")
+    _publish(client, HDR_ALICE, agent_id)
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/approve", headers=HDR_REVIEWER,
+    ).status_code == 200
+
+    assert client.delete(
+        f"/agent/{agent_id}", headers=HDR_ALICE,
+    ).status_code == 204
+    assert agent_id in {
+        a["id"]
+        for a in client.get("/agent/owned", headers=HDR_ALICE).json()["agents"]
+    }
+    delete_review = _run(
+        market_review_store.get_review_record(
+            client.app.state.storage, agent_id,
+            market_review_store.REVIEW_TYPE_DELETE,
+        ),
+    )
+    assert delete_review is not None and delete_review.status == "pending"
+    assert delete_review.applicant == "alice"
+
+    reviews = client.get(
+        "/agent/market/reviews",
+        params={"status": "pending"}, headers=HDR_REVIEWER,
+    ).json()["reviews"]
+    item = next(r for r in reviews if r["agent_id"] == agent_id)
+    assert item["review_type"] == "delete"
+
+    detail = client.get(
+        f"/agent/market/reviews/{agent_id}",
+        params={"review_type": "delete"}, headers=HDR_REVIEWER,
+    ).json()
+    assert detail["review_type"] == "delete"
+    assert detail["status"] == "pending"
+
+    resp = client.post(
+        f"/agent/market/reviews/{agent_id}/approve",
+        params={"review_type": "delete"}, headers=HDR_REVIEWER,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["review_type"] == "delete"
+    assert agent_id not in {
+        a["id"]
+        for a in client.get("/agent/owned", headers=HDR_ALICE).json()["agents"]
+    }
+    assert agent_id not in {
+        a["id"] for a in client.get("/agent/market").json()["agents"]
+    }
+    for review_type in (
+        market_review_store.REVIEW_TYPE_PUBLISH,
+        market_review_store.REVIEW_TYPE_DELETE,
+    ):
+        assert _run(market_review_store.get_review_record(
+            client.app.state.storage, agent_id, review_type,
+        )) is None
+
+
+def test_delete_approval_reject_keeps_agent(client):
+    """驳回删除审批：智能体原样保留，删除申请变 rejected。"""
+    agent_id = _create(client, HDR_ALICE, "驳回删除")
+    _publish(client, HDR_ALICE, agent_id)
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/approve", headers=HDR_REVIEWER,
+    ).status_code == 200
+    assert client.delete(
+        f"/agent/{agent_id}", headers=HDR_ALICE,
+    ).status_code == 204
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/reject",
+        params={"review_type": "delete"},
+        json={"reason": "暂不删除"}, headers=HDR_REVIEWER,
+    ).status_code == 200
+
+    review = _run(market_review_store.get_review_record(
+        client.app.state.storage, agent_id,
+        market_review_store.REVIEW_TYPE_DELETE,
+    ))
+    assert review is not None
+    assert review.status == "rejected" and review.reason == "暂不删除"
+    assert agent_id in {
+        a["id"]
+        for a in client.get("/agent/owned", headers=HDR_ALICE).json()["agents"]
+    }
+    assert agent_id in {
+        a["id"] for a in client.get("/agent/market").json()["agents"]
+    }
+
+
+def test_delete_request_is_idempotent(client):
+    """重复点删除仍 204，不建第二条删除审批。"""
+    agent_id = _create(client, HDR_ALICE, "重复删除")
+    _publish(client, HDR_ALICE, agent_id)
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/approve", headers=HDR_REVIEWER,
+    ).status_code == 200
+    for _ in range(2):
+        assert client.delete(
+            f"/agent/{agent_id}", headers=HDR_ALICE,
+        ).status_code == 204
+    reviews = client.get(
+        "/agent/market/reviews",
+        params={"status": "pending"}, headers=HDR_REVIEWER,
+    ).json()["reviews"]
+    assert len([
+        r for r in reviews
+        if r["agent_id"] == agent_id and r["review_type"] == "delete"
+    ]) == 1
+
+
+def test_review_type_query_validation(client):
+    """非法 review_type 在详情/通过/拒绝三个接口都返回 422。"""
+    agent_id = _create(client, HDR_ALICE, "类型校验")
+    _publish(client, HDR_ALICE, agent_id)
+    assert client.get(
+        f"/agent/market/reviews/{agent_id}",
+        params={"review_type": "bogus"}, headers=HDR_REVIEWER,
+    ).status_code == 422
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/approve",
+        params={"review_type": "bogus"}, headers=HDR_REVIEWER,
+    ).status_code == 422
+    assert client.post(
+        f"/agent/market/reviews/{agent_id}/reject",
+        params={"review_type": "bogus"},
+        json={"reason": "x"}, headers=HDR_REVIEWER,
+    ).status_code == 422

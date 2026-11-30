@@ -122,32 +122,15 @@ def _sync_prompt_placeholder(agent_id: str, prompt: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-@memory_router.put("/{agent_id}", summary="写某智能体记忆配置（partial payload）")
-async def put_agent_config(
+async def apply_memory_config_payload(
     agent_id: str,
-    body: _PatchBody,
-    user_id: str = Depends(get_current_user_id),
-) -> dict[str, Any]:
-    """写某智能体记忆配置：越权校验 + 先落库 + 注册 best-effort。
+    data: dict[str, Any],
+    agent_name: str | None = None,
+) -> MemoryAgentConfig:
+    """把一份记忆配置写入（合并 + epoch 推导 + 落库 + 平台注册）。
 
-    - 本地先 ``upsert_memory_config``（平台故障时配置也不丢，不再 502）；
-    - 双开关（注入/提取）任一开启且无 caller → 平台注册（请求经 mapping
-      构造）：成功回写 caller（``register_status=true``），失败记日志
-      （``register_status=false`` + ``register_error``，下次 PUT 自动补）；
-    - ``caller`` 为注册回写值、服务端管控：body 传入一律忽略；
-    - 双开关全关不注册（避免白注册）；
-    - ``switch_epoch`` 服务端推导（仅 ``extraction_enabled`` 变化时 +1），
-      客户端传入一律忽略（防篡改）；会话状态的惰性重置由 middleware /
-      锁内兜底按 epoch 收敛，此处**不触碰任何会话状态**；
-    - 已注册 agent 改提示词 → 占位同步（仅本地 + 日志）；
-    - ``agentName`` 仅注册透传平台（不入库）。
+    含 ``switch_epoch`` 服务端推导、平台注册 best-effort 的语义。
     """
-    await _assert_agent_owner(user_id, agent_id)
-    data = body.model_dump(exclude_none=True)
-    data.pop("agent_id", None)  # 主键以路径参数为准，不收 body 覆盖
-    data.pop("switch_epoch", None)  # 服务端推导，客户端不可写
-    data.pop("caller", None)  # 注册回写值，服务端管控，不收 body 覆盖
-    agent_name = data.pop("agentName", None) or agent_id
     existing = await memory_store.get_memory_config(agent_id)
     try:
         cfg = _merge(existing, data, agent_id)
@@ -175,7 +158,7 @@ async def put_agent_config(
     if (cfg.injection_enabled or cfg.extraction_enabled) and not cfg.caller:
         try:
             caller = await pf.register_agent(
-                mapping.build_register_request(cfg, agent_name)
+                mapping.build_register_request(cfg, agent_name or agent_id)
             )
             cfg = await memory_store.upsert_memory_config(
                 cfg.model_copy(update={"caller": caller})
@@ -194,7 +177,45 @@ async def put_agent_config(
         **cfg.model_dump(),
         register_status=bool(cfg.caller),
         register_error=register_error,
-    ).model_dump()
+    )
+
+
+async def apply_memory_config_delete(agent_id: str) -> None:
+    """删 agent 级记忆配置及其会话状态。"""
+    from . import cleanup_agent_memory
+
+    await cleanup_agent_memory(agent_id)
+
+
+@memory_router.put("/{agent_id}", summary="写某智能体记忆配置（partial payload）")
+async def put_agent_config(
+    agent_id: str,
+    body: _PatchBody,
+    user_id: str = Depends(get_current_user_id),
+) -> dict[str, Any]:
+    """写某智能体记忆配置：越权校验 + 先落库 + 注册 best-effort。
+
+    - 本地先 ``upsert_memory_config``（平台故障时配置也不丢，不再 502）；
+    - 双开关（注入/提取）任一开启且无 caller → 平台注册（请求经 mapping
+      构造）：成功回写 caller（``register_status=true``），失败记日志
+      （``register_status=false`` + ``register_error``，下次 PUT 自动补）；
+    - ``caller`` 为注册回写值、服务端管控：body 传入一律忽略；
+    - 双开关全关不注册（避免白注册）；
+    - ``switch_epoch`` 服务端推导（仅 ``extraction_enabled`` 变化时 +1），
+      客户端传入一律忽略（防篡改）；会话状态的惰性重置由 middleware /
+      锁内兜底按 epoch 收敛，此处**不触碰任何会话状态**；
+    - 已注册 agent 改提示词 → 占位同步（仅本地 + 日志）；
+    - ``agentName`` 仅注册透传平台（不入库）。
+    """
+    await _assert_agent_owner(user_id, agent_id)
+    data = body.model_dump(exclude_none=True)
+    data.pop("agent_id", None)  # 主键以路径参数为准，不收 body 覆盖
+    data.pop("switch_epoch", None)  # 服务端推导，客户端不可写
+    data.pop("caller", None)  # 注册回写值，服务端管控，不收 body 覆盖
+    agent_name = data.pop("agentName", None) or agent_id
+
+    cfg = await apply_memory_config_payload(agent_id, data, agent_name)
+    return cfg.model_dump()
 
 
 @memory_router.get("/{agent_id}", summary="读某智能体记忆配置")
@@ -223,12 +244,7 @@ async def delete_agent_config(
     """删除某智能体记忆配置及其全部会话状态（越权校验 + 本地删 + 平台删除占位日志）。"""
     await _assert_agent_owner(user_id, agent_id)
 
-    # 延迟导入：routers 在 memory/__init__ 装配期被 import，模块顶层导入
-    # cleanup_agent_memory 会形成循环依赖。该函数内部「先删配置、再清状态」，
-    # 状态清理失败只记日志（与删除 agent 联动语义一致）。
-    from . import cleanup_agent_memory
-
-    await cleanup_agent_memory(agent_id)
+    await apply_memory_config_delete(agent_id)
     _sync_delete_placeholder(agent_id, user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

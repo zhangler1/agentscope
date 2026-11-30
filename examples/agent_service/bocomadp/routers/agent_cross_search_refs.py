@@ -131,6 +131,7 @@ async def set_cross_search_refs(
         (it.owner_user_code, it.space_code, names[(it.owner_user_code, it.space_code)])
         for it in body
     ]
+
     await cross_search_ref_sync(owner_id, agent_id, refs)
     # 管理员代他人同步引用知识空间留痕
     log_audit(

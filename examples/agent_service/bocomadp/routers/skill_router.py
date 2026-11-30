@@ -1306,6 +1306,7 @@ async def enable_agent_skill(
     ``used`` 标记以该表为准；表里原本没有该 agent 的记录时，用本次拿到的工作
     区清单建行（其余技能按 ``uploaded``/``unknown``），本次技能标
     ``skillhub``。写表失败只打 warning，不影响安装结果。
+
     """
     await access.resolve_agent(user_id, agent_id)
 
