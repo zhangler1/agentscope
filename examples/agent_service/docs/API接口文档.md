@@ -175,7 +175,7 @@ context 下，项目扩展参数经嵌套 key `custom_params` 传递（原顶层
 | `psnl_category_id_list` | list[str] | 个人知识分类 ID（强制覆盖） |
 | `custom_prompt` | str | 请求级自定义提示词（整体覆盖 system 提示词） |
 | `vector_search_switch` | bool | 显式 `false` → 不挂 vector_search 工具（默认挂载；cross_search 始终挂载） |
-| `online_search_switch` | bool | 显式 `true` → 挂 online_search 联网搜索（默认不挂） |
+| `online_search_switch` | bool | 已废弃；联网搜索与 cross_search 一致始终构建，由 per-agent 白名单 / usableTools 控制 |
 | `personal_search_switch` | bool | 显式 `true` 且空间参数齐备 → 挂 personal_search 个人知识库搜索 |
 | `tools_param.personalKnowledgeSearch` | dict | 个人空间参数（`psnlSpaceCodeId` / `psnlCategoryIdList`，强制覆盖） |
 | `tools_param.source_param` | dict | 向量检索源参数（sourceType / repository / aggRepositories / HNSSParam） |

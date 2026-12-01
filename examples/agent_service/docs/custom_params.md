@@ -58,8 +58,8 @@ deerflow_chat.py  路由层（FastAPI 端点）
   ┌─────────────────────────────────────────────────────────────┐
 │ AgentToolFactory → build_enterprise_tools()                 │
 │   · cross_search 始终挂载（参数从智能体级配置读取）          │
+│   · online_search 与 cross_search 一致始终挂载               │
 │   · vector_search_switch=False → 不挂 vector_search 工具     │
-  │   · online_search_switch=true → 挂 online_search             │
   │   · personal_search_switch=true + 空间参数齐备 → 挂 personal_search │
   │                                                             │
   │ Agent 组装 → build_enterprise_middlewares()                 │
@@ -233,7 +233,7 @@ class CustomPromptMiddleware(MiddlewareBase):
 | 开关 | deer-flow 默认 | bocomadp 语义 | 生效点 |
 |---|---|---|---|
 | `vector_search_switch` | True | 显式 `False` → 不挂 vector_search 工具（cross_search 始终挂载） | `build_enterprise_tools` |
-| `online_search_switch` | False | 显式 `True` → 挂 online_search 联网搜索（默认不挂） | `build_enterprise_tools` |
+| `online_search` | — | 与 cross_search 一致始终构建，由 per-agent 白名单 / `usableTools` 控制；`online_search_switch` 已废弃 | `build_enterprise_tools` |
 | `personal_search_switch` | False | 显式 `True` 且空间参数齐备 → 挂 personal_search 工具 | `build_enterprise_tools` |
 | `usableTools` | — | 请求级企业工具名单（见下方说明）：缺失/None/空数组 → 全禁用；非空 → 只挂名单内；`read_tool_result` 豁免（始终默认挂载） | `build_enterprise_tools` + 白名单豁免 |
 
@@ -241,15 +241,13 @@ class CustomPromptMiddleware(MiddlewareBase):
 # enterprise.py（工具挂载开关，2026-08-20 起 cross_search 不受 vector 开关控制）
 params = get_custom_params()
 tools.append(cross_search_tool)              # cross_search 始终挂载
+tools.append(online_search_tool)             # 与 cross_search 一致始终挂载
 
 vector_switch = params.get("vector_search_switch")
 if vector_switch is False:
     logger.info("vector_search disabled by vector_search_switch=false")
 else:
     tools.append(vector_search_tool)          # 未传默认挂载（对齐 deer-flow 默认 True）
-
-if params.get("online_search_switch") is True:
-    tools.append(online_search_tool)          # 显式 True 才挂联网搜索
 
 pks = (params.get("tools_param") or {}).get("personalKnowledgeSearch") or {}
 if (
@@ -274,7 +272,7 @@ personal_search 工具（行内搜索之外的"个人知识库搜索"维度）�
 - **缺失 / `null` / 非数组 / 空数组 → 不挂载任何企业工具**（全禁用，
   破坏性语义：请求方不传 usableTools 时企业检索能力全部失效）；
 - 非空数组 → 只保留名单内的企业工具；**名单只收缩、不扩张**——
-  `online_search_switch` 等开关关闭的工具即使列入名单也不会挂载；
+  `vector_search_switch` 等开关关闭的工具即使列入名单也不会挂载；
 - 名单只作用于企业工具层：builtins（Bash/Read/Write 等）、项目工具、
   团队/规划工具、skill 执行依赖的通用工具**不受影响**；
 - 名单内的企业工具**豁免** per-agent 白名单（`main.py build_agent_tools`
@@ -311,7 +309,7 @@ def resolve_auth_params(custom_params) -> ResolvedAuth:
 |---|---|---|---|
 | `custom_prompt` | str | CustomPromptMiddleware | 请求级自定义提示词（整体覆盖 system 提示词） |
 | `vector_search_switch` | bool | build_enterprise_tools | 显式 False 卸载 vector_search（默认挂载；cross_search 不受控） |
-| `online_search_switch` | bool | build_enterprise_tools | 显式 True 挂 online_search（默认不挂） |
+| `online_search_switch` | bool | — | 已废弃；online_search 与 cross_search 一致始终构建，由白名单 / usableTools 控制 |
 | `personal_search_switch` | bool | build_enterprise_tools | 显式 True 且空间参数齐备 → 挂 personal_search |
 | `usableTools` | list[str] | build_enterprise_tools + 白名单豁免 | 请求级企业工具名单：只挂名单内（中/英文名均可）；缺失/None/空数组 → 全禁用；名单内工具豁免 per-agent 白名单；read_tool_result 豁免名单始终默认挂载 |
 | `tools_param.personalKnowledgeSearch` | dict | PersonalSpacecodeOverrideMiddleware | 个人空间参数（psnlSpaceCodeId / psnlCategoryIdList）强制覆盖 |
