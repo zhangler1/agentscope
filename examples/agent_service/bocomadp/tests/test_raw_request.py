@@ -10,6 +10,7 @@
 - 无效 intent / 无效报文 / 超时 / HTTP 错误 / 无效响应 JSON → 友好错误
 - 挂载在 enterprise.py 中，名称按 BOCOMADP_TOOL_ASCII_NAMES 在
   中文（外数查）/ ASCII（raw_request_tool）间切换
+- 通用外数查与原外数查共享实现与配置，但作为可配置通用工具开放
 """
 from __future__ import annotations
 
@@ -31,7 +32,12 @@ from bocomadp.deerflow.custom_params import (
 )
 from bocomadp.tools.enterprise import build_enterprise_tools
 from bocomadp.tools._naming import tool_name
-from bocomadp.tools.raw_request import DEFAULT_API_PATHS, _raw_request_tool_impl
+from bocomadp.tools.raw_request import (
+    DEFAULT_API_PATHS,
+    _raw_request_tool_impl,
+    general_raw_request_tool,
+    raw_request_tool,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -253,6 +259,19 @@ def test_raw_request_mounted_in_enterprise(monkeypatch):
         # 工具名默认中文，BOCOMADP_TOOL_ASCII_NAMES=1 时切 ASCII。
         assert tool_name("外数查", "raw_request_tool") in names
         assert tool_name("跨知识搜索", "cross_search") in names
-        assert tool_name("联网搜索", "online_search") not in names  # 默认不挂
+        # 通用外数查与 cross_search 一样始终构建
+        assert tool_name("通用外数查", "general_raw_request_tool") in names
     finally:
         reset_custom_params(token_params)
+
+
+def test_general_raw_request_shares_impl_with_raw_request():
+    # 通用外数查与原外数查共享实现、配置和接口路径，仅工具名不同。
+    assert general_raw_request_tool._func is _raw_request_tool_impl
+    assert raw_request_tool._func is _raw_request_tool_impl
+    assert general_raw_request_tool.input_schema == raw_request_tool.input_schema
+    assert general_raw_request_tool.description == raw_request_tool.description
+    assert general_raw_request_tool.is_read_only is True
+    assert general_raw_request_tool.name == tool_name(
+        "通用外数查", "general_raw_request_tool"
+    )

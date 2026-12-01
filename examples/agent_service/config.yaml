@@ -172,7 +172,7 @@ cross_search_space:
 online_search:
   # 指向本地 mock（examples/agent_service/mock_search_server.py）：
   #   python mock_search_server.py  # 监听 0.0.0.0:8001
-  api_url: "http://12.244.66.225111111111/ELLM.ELLM-OFFICE.V-1.0/querySources.do"
+  api_url: "http://12.244.130.39/ELLM.ELLM-OFFICE.V-1.0/querySources.do"
   timeout: 30
   max_results: 5
 

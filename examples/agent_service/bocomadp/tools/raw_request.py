@@ -14,6 +14,9 @@
 【接口说明】
 ``DEFAULT_API_PATHS`` 为接口标识到联机路径的映射（原工程原样保留）；
 域名（根地址）由 ``config/raw_request_config.py`` 提供。
+本模块同时提供 ``raw_request_tool``（外数查，智能体专用）与
+``general_raw_request_tool``（通用外数查，可配置企业工具），二者共享
+同一实现、配置与接口路径，仅工具名与挂载方式不同。
 """
 from __future__ import annotations
 
@@ -161,5 +164,13 @@ if FunctionTool is not None and ToolMiddlewareBase is not None:
         name=tool_name("外数查", "raw_request_tool"),
         is_read_only=True,
     )
+    # 通用外数查：与原“外数查”共享同一实现、配置和 9 个接口路径，
+    # 仅工具名不同，便于像 cross_search 一样通过智能体工具白名单开放。
+    general_raw_request_tool = FunctionTool(
+        _raw_request_tool_impl,
+        name=tool_name("通用外数查", "general_raw_request_tool"),
+        is_read_only=True,
+    )
 else:
     raw_request_tool = _raw_request_tool_impl
+    general_raw_request_tool = _raw_request_tool_impl
