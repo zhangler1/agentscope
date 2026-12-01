@@ -48,6 +48,7 @@ from agentscope.app.storage._sql._tables import SessionRow
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 
 from bocomadp import (
+    agent_operation_log_store,
     chat_concurrency_config,
     market_review_store,
     market_reviewers,
@@ -145,6 +146,8 @@ def client(tmp_path, tmp_path_factory, monkeypatch):
             await team_store.ensure_team_tables(storage)
             await market_store.ensure_market_tables(storage)
             await market_review_store.ensure_review_tables(storage)
+            # 发布/删除/审批会追加操作日志，缺表会让写接口 500
+            await agent_operation_log_store.ensure_operation_log_tables(storage)
             role_store.bind_storage(storage)
             await role_store.ensure_tables()
             await role_store.assign_role("reviewer-1", role_store.REVIEWER_ROLE)
@@ -1055,7 +1058,12 @@ def test_reviews_keyword_fuzzy_matches_by_name(client):
 
 def test_review_detail_endpoint(client):
     """详情接口：发布表单字段 + 审核概况（reason 按状态区分）；404。"""
-    aid = _create(client, HDR_ALICE, name="智文管理系统")
+    aid = _create(
+        client,
+        HDR_ALICE,
+        name="智文管理系统",
+        description="智文管理系统的智能体简介",
+    )
     # 无申请记录 → 404
     assert client.get(
         f"/agent/market/reviews/{aid}", headers=HDR_USER,
@@ -1073,7 +1081,10 @@ def test_review_detail_endpoint(client):
     assert body["department"] == _PUB_BODY["department"]
     assert body["system_name"] == _PUB_BODY["system_name"]
     assert body["tag"] == _PUB_BODY["tag"]
-    assert body["description"] == _PUB_BODY["description"]
+    # 智能体简介（payload 实时取）与发布用途介绍（审批表定格）分两个字段
+    assert body["description"] == "智文管理系统的智能体简介"
+    assert body["publish_description"] == _PUB_BODY["description"]
+    assert "system_prompt" not in body
     assert body["status"] == "pending"
     assert body["reason"] == ""
     assert body["reviewed_at"] is None

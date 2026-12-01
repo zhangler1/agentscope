@@ -18,6 +18,11 @@ PUT 后下一个 ``POST /chat/`` 请求即按新上限拦截，无需重启。
 兜底。列表不做可见性过滤（跨用户全量，仅管理员可见）；PUT/DELETE 的
 存在性校验也跨用户（按 agent_id 直查 ``agents`` 表，不带归属过滤），
 管理员可配置所有已通过审批的智能体，不受智能体归属限制。
+
+PUT / DELETE 成功后各追加一条 ``concurrency`` 操作日志（内容形如
+"设置并发路数：5 路 → 8 路"、"取消并发配置：5 路 → 默认 1 路"），
+操作人取 ``X-User-ID`` 与可选的 ``login_name`` / ``user_name`` 请求头；
+日志写失败只告警，不回滚已生效的配置。
 """
 from __future__ import annotations
 
@@ -25,12 +30,15 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from agentscope.app.deps import get_current_user_id
+from agentscope.app.deps import get_current_user_id, get_storage
+from agentscope.app.storage import StorageBase
 
 from bocomadp import chat_concurrency_config, role_store
+from bocomadp.agent_operation_log_store import OP_CONCURRENCY, append_log_safe
+from bocomadp.operator_identity import read_operator_identity
 
 logger = logging.getLogger("bocomadp.agent_chat_concurrency")
 
@@ -78,6 +86,15 @@ async def _resolve_agent(agent_id: str) -> str:
     return names[agent_id]
 
 
+def _fmt_limit(value: int | None) -> str:
+    """并发上限的可读文案（写操作日志用）：未配置 / 不限 / N 路。"""
+    if value is None:
+        return "未配置（默认 1 路）"
+    if value == 0:
+        return "不限（0）"
+    return f"{value} 路"
+
+
 def _fmt_ts(ts: float | None) -> str | None:
     """epoch 秒 → ISO 时间串（接口展示口径）。"""
     if ts is None:
@@ -93,7 +110,9 @@ def _fmt_ts(ts: float | None) -> str | None:
 )
 async def set_chat_concurrency(
     body: ChatConcurrencyRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
+    storage: StorageBase = Depends(get_storage),
 ) -> dict:
     await _require_admin(user_id)
     agent_name = await _resolve_agent(body.agent_id)
@@ -105,6 +124,11 @@ async def set_chat_concurrency(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="仅审核通过的智能体可配置并发路数；审批状态暂不可用时请稍后重试。",
         )
+
+    # 写之前先取生效旧值，操作日志要记"旧值 → 新值"
+    old_limit, _old_source = await chat_concurrency_config.get_effective(
+        body.agent_id,
+    )
 
     # 1. PG 真源（持久化，重启不丢）；名称由 _resolve_agent 关联 agents
     #    表取快照存入，供列表按名称模糊查询（改名后需重新 PUT 才刷新）。
@@ -122,6 +146,21 @@ async def set_chat_concurrency(
         body.agent_id,
         body.max_running,
         runtime_synced,
+    )
+    # 操作日志：容错写入（失败只告警，不影响已生效的配置）
+    operator = read_operator_identity(request)
+    await append_log_safe(
+        storage,
+        operation_type=OP_CONCURRENCY,
+        operation_content=(
+            f"设置并发路数：{_fmt_limit(old_limit)} → "
+            f"{_fmt_limit(body.max_running)}"
+        ),
+        agent_id=body.agent_id,
+        agent_name=agent_name,
+        login_name=operator.login_name,
+        user_name=operator.user_name,
+        operator_id=user_id,
     )
     return {
         "agent_id": body.agent_id,
@@ -183,15 +222,33 @@ async def _list_all(
     summary="删除配置，回到默认 1 路（删 PG 真源 + 删运行时热层）",
 )
 async def delete_chat_concurrency(
+    request: Request,
     agent_id: str = Query(min_length=1),
     user_id: str = Depends(get_current_user_id),
+    storage: StorageBase = Depends(get_storage),
 ) -> dict:
     await _require_admin(user_id)
-    await _resolve_agent(agent_id)
+    agent_name = await _resolve_agent(agent_id)
+
+    # 删之前先取生效旧值，日志要记"从几路回落到默认 1 路"
+    old_limit, _old_source = await chat_concurrency_config.get_effective(agent_id)
 
     await chat_concurrency_config.clear_agent_config(agent_id)
 
     logger.info("agent_chat_concurrency: %s -> reset to default limit 1", agent_id)
+    operator = read_operator_identity(request)
+    await append_log_safe(
+        storage,
+        operation_type=OP_CONCURRENCY,
+        operation_content=(
+            f"取消并发配置：{_fmt_limit(old_limit)} → 默认 1 路"
+        ),
+        agent_id=agent_id,
+        agent_name=agent_name,
+        login_name=operator.login_name,
+        user_name=operator.user_name,
+        operator_id=user_id,
+    )
     return {
         "agent_id": agent_id,
         "max_running": None,  # 无显式配置，闸机按默认 1 路处理

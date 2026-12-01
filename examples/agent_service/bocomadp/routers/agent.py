@@ -26,6 +26,7 @@ from agentscope.app.deps import (
 from bocomadp import chat_concurrency_config, role_store
 from bocomadp.agent_delete_service import purge_agent_completely
 from bocomadp.agent_operation_log_store import (
+    OP_CONCURRENCY,
     OP_CREATE,
     OP_DELETE,
     OP_PUBLISH,
@@ -259,23 +260,43 @@ async def _attach_publish_status(
     下架后记录已清除则回落空值。数据同样来自已有的两次批量查询，
     **不新增查询次数**。
 
+    另附 ``delete_status``：**只有删除申请在途时**为 ``pending``，其余
+    情况（未申请 / 已驳回 / 无记录）保持空串。它不影响 ``publish_status``
+    ——删除申请在途时智能体仍在市场，发布状态仍是 approved。该字段
+    多一次 ``id IN`` 批量查询（与发布审批同款，不逐条）。
+
     调用方：``GET /agent/``（分页后的当前页批量附带）与
     ``_to_team_view``（PATCH 单条返回附带）。
     """
     if not items:
         return
-    from bocomadp.market_review_store import STATUS_APPROVED, STATUS_REJECTED
+    from bocomadp.market_review_store import STATUS_APPROVED, STATUS_PENDING
+    from bocomadp.market_review_store import STATUS_REJECTED
     from bocomadp.market_review_store import review_status_map
     from bocomadp.market_store import list_market_entries
 
     ids = [item.id for item in items]
     status_map = await review_status_map(storage, ids)
+    # 删除审批单独批量取一次（两类记录互不覆盖，仍是一次 id IN 查询）：
+    # 只有"在途"才在视图上标 pending，其余情况保持空串，前端只看这一个
+    # 字段即可判断"删除审批中"。
+    delete_map = await review_status_map(
+        storage,
+        ids,
+        review_type=REVIEW_TYPE_DELETE,
+    )
     market_map = {
         e.agent_id: e
         for e in await list_market_entries(storage)
         if e.agent_id in set(ids)
     }
     for item in items:
+        delete_review = delete_map.get(item.id)
+        if (
+            delete_review is not None
+            and delete_review.status == STATUS_PENDING
+        ):
+            item.delete_status = STATUS_PENDING
         review = status_map.get(item.id)
         entry = market_map.get(item.id)
         if entry is not None:
@@ -500,7 +521,9 @@ async def list_operation_logs(
     agent_id: str | None = Query(default=None, description="按智能体 id 过滤"),
     operation_type: str | None = Query(
         default=None,
-        description="create/delete/publish/review；不传或 all = 全部",
+        description=(
+            "create/delete/publish/review/concurrency；不传或 all = 全部"
+        ),
     ),
     start: str | None = Query(
         default=None,
@@ -518,7 +541,7 @@ async def list_operation_logs(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> dict[str, Any]:
-    """四类操作日志（新增/删除/发布/审批），与业务表的写入同事务外追加。
+    """五类操作日志（新增/删除/发布/审批/并发路数），与业务表的写入同事务外追加。
 
     姓名两列原样返回给前端自行拼接；``start`` / ``end`` 用 ISO 字符串
     （如 ``2026-11-26T09:00:00``），**不带时区偏移按北京时间解释**
@@ -560,10 +583,14 @@ async def list_operation_logs(
         OP_DELETE,
         OP_PUBLISH,
         OP_REVIEW,
+        OP_CONCURRENCY,
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="operation_type 仅支持 create/delete/publish/review/all。",
+            detail=(
+                "operation_type 仅支持 "
+                "create/delete/publish/review/concurrency/all。"
+            ),
         )
 
     return await list_logs(
@@ -830,17 +857,30 @@ async def list_owned_agents(
     # 发布/审批状态批量附带（"我的智能体"页渲染状态标签用）：
     # 两步小查询——审批表一次 id IN + 市场名单一次全量（表小，内存过滤），
     # 不逐条查询。已在市场（含平台内置手动上架）恒为 approved。
-    from bocomadp.market_review_store import STATUS_APPROVED, STATUS_REJECTED
+    from bocomadp.market_review_store import STATUS_APPROVED, STATUS_PENDING
+    from bocomadp.market_review_store import STATUS_REJECTED
     from bocomadp.market_review_store import review_status_map
     from bocomadp.market_store import list_market_entries
 
     status_map = await review_status_map(storage, owned_ids)
+    # 删除审批单独批量取一次：只有"在途"才标 pending，其余空串。
+    delete_map = await review_status_map(
+        storage,
+        owned_ids,
+        review_type=REVIEW_TYPE_DELETE,
+    )
     market_map = {
         e.agent_id: e
         for e in await list_market_entries(storage)
         if e.agent_id in set(owned_ids)
     }
     for item in items:
+        delete_review = delete_map.get(item.id)
+        if (
+            delete_review is not None
+            and delete_review.status == STATUS_PENDING
+        ):
+            item.delete_status = STATUS_PENDING
         review = status_map.get(item.id)
         entry = market_map.get(item.id)
         if entry is not None:

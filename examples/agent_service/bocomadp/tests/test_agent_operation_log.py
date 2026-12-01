@@ -24,12 +24,14 @@ from agentscope.app.workspace_manager import LocalWorkspaceManager
 from bocomadp import (
     agent_operation_log_store as log_store,
     agents_extend_store,
+    chat_concurrency_config,
     market_review_store,
     market_store,
     role_store,
     team_store,
 )
 from bocomadp.routers.agent import agent_router
+from bocomadp.routers.agent_chat_concurrency import agent_chat_concurrency_router
 from bocomadp.routers.market import market_router
 
 HDR = {"X-User-ID": "tester"}
@@ -89,6 +91,40 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(role_store, "has_role", _has_role)
     monkeypatch.setattr("bocomadp.routers.market.is_reviewer", _is_reviewer)
 
+    # 并发上限的 PG/热层全部替换成内存桩（本文件只验证日志落库）
+    conc: dict[str, int] = {}
+
+    async def _cc_upsert(agent_id: str, max_running: int, agent_name="") -> None:
+        conc[agent_id] = max_running
+
+    async def _cc_names(ids: list[str]) -> dict[str, str]:
+        return {i: "并发日志-智能体" for i in ids}
+
+    async def _cc_set_runtime(agent_id: str, max_running: int) -> bool:
+        return True
+
+    async def _cc_get_effective(agent_id: str):
+        if agent_id in conc:
+            return conc[agent_id], "pg"
+        return None, "default"
+
+    async def _cc_clear(agent_id: str) -> None:
+        conc.pop(agent_id, None)
+
+    async def _cc_approved(agent_id: str) -> bool:
+        return True
+
+    for name, fn in [
+        ("pg_upsert", _cc_upsert),
+        ("pg_agent_names", _cc_names),
+        ("set_runtime", _cc_set_runtime),
+        ("get_effective", _cc_get_effective),
+        ("clear_agent_config", _cc_clear),
+        ("is_agent_approved", _cc_approved),
+    ]:
+        monkeypatch.setattr(chat_concurrency_config, name, fn)
+
+
     app = create_app(
         storage=storage,
         message_bus=InMemoryMessageBus(),
@@ -98,6 +134,7 @@ def client(tmp_path, monkeypatch):
     _remove_framework_agent_routes(app)
     app.include_router(agent_router)
     app.include_router(market_router)
+    app.include_router(agent_chat_concurrency_router)
     with TestClient(app) as c:
         yield c
 
@@ -315,6 +352,37 @@ def test_repeated_publish_writes_only_one_log(client):
         if x["operation_type"] == "publish"
     ]
     assert len(publish) == 1
+
+
+def test_concurrency_put_delete_logs_are_queryable(client):
+    """并发路数设置/取消各落一条 concurrency 日志，可按类型筛选查到。"""
+    aid = _create(client, "并发日志")
+    for size in (5, 8):
+        r = client.put(
+            "/agents/chat-concurrency",
+            json={"agent_id": aid, "max_running": size},
+            headers={**REVIEWER, **HEADS},
+        )
+        assert r.status_code == 200, r.text
+    r = client.delete(
+        "/agents/chat-concurrency",
+        params={"agent_id": aid},
+        headers={**REVIEWER, **HEADS},
+    )
+    assert r.status_code == 200, r.text
+
+    rows = _logs(client, agent_id=aid, operation_type="concurrency")["items"]
+    assert [x["operation_content"] for x in rows] == [
+        "取消并发配置：8 路 → 默认 1 路",
+        "设置并发路数：5 路 → 8 路",
+        "设置并发路数：未配置（默认 1 路） → 5 路",
+    ]
+    assert all(x["operation_type"] == "concurrency" for x in rows)
+    assert all(x["agent_name"] == "并发日志-智能体" for x in rows)
+    assert all(x["operator_id"] == REVIEWER["X-User-ID"] for x in rows)
+    assert all((x["login_name"], x["user_name"]) == ("jinyul", "张三") for x in rows)
+    # 不过滤类型时同样混在全部日志里（create + 3 条并发）
+    assert _logs(client, agent_id=aid)["total"] == 4
 
 
 def test_republish_after_reject_writes_new_log(client):

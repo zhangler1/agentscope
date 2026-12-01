@@ -187,6 +187,16 @@ class TeamAgentView(AgentView):
             " approved。"
         ),
     )
+    delete_status: str = Field(
+        default="",
+        description=(
+            "删除审批状态：**仅当删除申请在途时为 `pending`**；"
+            "未申请过删除、申请已被驳回、无记录等情况一律为空串。"
+            "它不改变 ``publish_status``——删除申请在途时智能体仍在"
+            "市场，``publish_status`` 仍是 approved。前端列表按本字段"
+            "判断「删除审批中」。"
+        ),
+    )
     publish_info: PublishInfoView = Field(
         default_factory=PublishInfoView,
         description=(
@@ -341,6 +351,14 @@ class OwnedAgentView(BaseModel):
             "发布/审批状态：not_submitted（从未提交）/ pending（审核中）"
             "/ approved（已上架市场）/ rejected（已拒绝）。已在市场的"
             "智能体（含平台内置手动上架）恒为 approved。"
+        ),
+    )
+    delete_status: str = Field(
+        default="",
+        description=(
+            "删除审批状态：**仅当删除申请在途时为 `pending`**；"
+            "未申请过删除、申请已被驳回、无记录等情况一律为空串。"
+            "与 GET /agent/ 的同名字段同口径。"
         ),
     )
     publish_info: PublishInfoView = Field(

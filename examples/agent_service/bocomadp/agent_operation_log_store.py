@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """智能体操作日志表（``agent_operation_log``）+ 异步访问层。
 
-只记四类操作（编辑不单独记）：
+只记五类操作（编辑不单独记）：
 
 - ``create``  新增智能体；
 - ``delete``  删除智能体（审批通过后真删时才记）；
 - ``publish`` 发布申请（删除申请也记此类，用内容区分）；
-- ``review``  审批（同意和驳回都算，用内容区分）。
+- ``review``  审批（同意和驳回都算，用内容区分）；
+- ``concurrency`` 并发路数配置（设置/取消，内容写成"旧值 → 新值"）。
 
 ``agent_name`` 是操作发生时的名称快照——智能体删掉之后日志里仍看得到
 名字。``login_name`` / ``user_name`` 来自写接口的请求头，非 SQL 存储或
@@ -38,7 +39,15 @@ OP_DELETE = "delete"
 OP_PUBLISH = "publish"
 #: 审批（同意/驳回，内容区分）
 OP_REVIEW = "review"
-_VALID_TYPES = (OP_CREATE, OP_DELETE, OP_PUBLISH, OP_REVIEW)
+#: 并发路数配置（设置/调整/取消，内容含"旧值 → 新值"）
+OP_CONCURRENCY = "concurrency"
+_VALID_TYPES = (
+    OP_CREATE,
+    OP_DELETE,
+    OP_PUBLISH,
+    OP_REVIEW,
+    OP_CONCURRENCY,
+)
 
 
 class _OperationLogBase(DeclarativeBase):
@@ -237,6 +246,7 @@ async def list_logs(
 
 
 __all__ = [
+    "OP_CONCURRENCY",
     "OP_CREATE",
     "OP_DELETE",
     "OP_PUBLISH",

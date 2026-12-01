@@ -210,7 +210,7 @@ class MarketPublishStatusView(BaseModel):
 class MarketReviewItemView(BaseModel):
     """审批列表条目（审批记录 + 从 agents 表现查的智能体内容）。
 
-    ``name`` / ``system_prompt`` **不存**审批表，每次查询从 agents
+    ``name`` / ``description`` **不存**审批表，每次查询从 agents
     表现取——审批人看到的永远是智能体当前最新内容。
     """
 
@@ -223,9 +223,19 @@ class MarketReviewItemView(BaseModel):
         ),
     )
     name: str = Field(description="智能体名称（agents.payload 实时取）。")
-    system_prompt: str = Field(
+    description: str = Field(
         default="",
-        description="智能体提示词（agents.payload 实时取）。",
+        description=(
+            "智能体简介（agents.payload 实时取，创建/编辑智能体时作者填的"
+            "那份；与 GET /agent/market 列表的 description 同一口径）。"
+        ),
+    )
+    publish_description: str = Field(
+        default="",
+        description=(
+            "发布申请时填的用途介绍（存在审批表里，随发布申请定格；"
+            "智能体后续编辑不影响它）。"
+        ),
     )
     applicant: str = Field(description="申请人姓名（发布时传入的 user_name）。")
     status: str = Field(description="审批状态：pending/approved/rejected。")
@@ -251,10 +261,6 @@ class MarketReviewItemView(BaseModel):
     tag: str = Field(
         default="",
         description="业务条线（发布时必填，即市场标签）。",
-    )
-    description: str = Field(
-        default="",
-        description="说明（发布弹窗填写的用途介绍，审批人查看）。",
     )
     reviewed_at: datetime | None = Field(
         default=None,
