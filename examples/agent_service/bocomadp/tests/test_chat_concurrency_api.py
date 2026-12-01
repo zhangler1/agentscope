@@ -25,6 +25,8 @@ from bocomadp.routers.agent_chat_concurrency import (
 ADMIN = "reviewer-1"
 HDR = {"X-User-ID": ADMIN}
 HDR_USER = {"X-User-ID": "test-user"}
+# 操作人姓名头：中文按前端 encodeURIComponent 口径编码
+HEADS = {"login_name": "jinyul", "user_name": "%E5%BC%A0%E4%B8%89"}
 
 # 桩 storage 里的智能体名册（agent_id → name）
 _AGENTS = {
@@ -120,6 +122,22 @@ def env(monkeypatch):
     app.state.storage = _FakeStorage()
     with TestClient(app) as test_client:
         yield test_client, db, cache
+
+
+@pytest.fixture
+def log_calls(monkeypatch):
+    """收集操作日志写入参数（桩 storage 无 session factory，真实写入会返回 0）。"""
+    calls: list[dict] = []
+
+    async def _fake_append_log_safe(storage, **kwargs):
+        calls.append(kwargs)
+        return len(calls)
+
+    monkeypatch.setattr(
+        "bocomadp.routers.agent_chat_concurrency.append_log_safe",
+        _fake_append_log_safe,
+    )
+    return calls
 
 
 def _run(coro):
@@ -508,3 +526,105 @@ def test_admin_full_flow_with_role_gate(env):
     assert client.get(
         "/agents/chat-concurrency", headers=HDR,
     ).json()["items"] == []
+
+
+# ── 操作日志（PUT/DELETE 各记一条 concurrency，内容含"旧值 → 新值"） ──────
+
+
+def test_put_writes_log_with_old_and_new(env, log_calls):
+    """PUT 修改：日志内容记生效旧值 → 新值，并带上操作人身份。"""
+    client, db, cache = env
+    db["ag-1"] = (5, time.time(), _AGENTS["ag-1"])
+    cache["ag-1"] = 5
+
+    resp = client.put(
+        "/agents/chat-concurrency",
+        json={"agent_id": "ag-1", "max_running": 8},
+        headers={**HDR, **HEADS},
+    )
+    assert resp.status_code == 200
+
+    assert len(log_calls) == 1
+    entry = log_calls[0]
+    assert entry["operation_type"] == "concurrency"
+    assert entry["operation_content"] == "设置并发路数：5 路 → 8 路"
+    assert entry["agent_id"] == "ag-1"
+    assert entry["agent_name"] == "数据分析助手"
+    assert entry["operator_id"] == ADMIN
+    assert (entry["login_name"], entry["user_name"]) == ("jinyul", "张三")
+
+
+def test_put_first_time_log_shows_default_baseline(env, log_calls):
+    """首次配置：旧值按"未配置（默认 1 路）"记，不写成 None。"""
+    client, *_ = env
+    resp = client.put(
+        "/agents/chat-concurrency",
+        json={"agent_id": "ag-1", "max_running": 3},
+        headers=HDR,
+    )
+    assert resp.status_code == 200
+    assert log_calls[0]["operation_content"] == (
+        "设置并发路数：未配置（默认 1 路） → 3 路"
+    )
+    # 没传姓名头 → 两列为 None（落库时变空串）
+    assert log_calls[0]["login_name"] is None
+    assert log_calls[0]["user_name"] is None
+
+
+def test_put_zero_logs_as_unlimited(env, log_calls):
+    """0 = 显式不限，日志里写"不限（0）"，避免前端显示成 0 路。"""
+    client, db, cache = env
+    db["ag-1"] = (5, time.time(), _AGENTS["ag-1"])
+    cache["ag-1"] = 5
+    resp = client.put(
+        "/agents/chat-concurrency",
+        json={"agent_id": "ag-1", "max_running": 0},
+        headers=HDR,
+    )
+    assert resp.status_code == 200
+    assert log_calls[0]["operation_content"] == "设置并发路数：5 路 → 不限（0）"
+
+
+def test_delete_writes_log_about_fallback_to_one(env, log_calls):
+    """DELETE：日志记旧值 → 默认 1 路。"""
+    client, db, cache = env
+    db["ag-1"] = (5, time.time(), _AGENTS["ag-1"])
+    cache["ag-1"] = 5
+
+    resp = client.delete(
+        "/agents/chat-concurrency",
+        params={"agent_id": "ag-1"},
+        headers={**HDR, **HEADS},
+    )
+    assert resp.status_code == 200
+    assert len(log_calls) == 1
+    entry = log_calls[0]
+    assert entry["operation_type"] == "concurrency"
+    assert entry["operation_content"] == "取消并发配置：5 路 → 默认 1 路"
+    assert entry["agent_id"] == "ag-1"
+    assert entry["agent_name"] == "数据分析助手"
+    assert entry["operator_id"] == ADMIN
+    assert (entry["login_name"], entry["user_name"]) == ("jinyul", "张三")
+
+
+def test_rejected_writes_leave_no_log(env, log_calls):
+    """门禁/存在性/未过审被拒的请求不产生日志（只有成功的写才记）。"""
+    client, db, cache = env
+    db["ag-1"] = (5, time.time(), _AGENTS["ag-1"])
+
+    assert client.put(
+        "/agents/chat-concurrency",
+        json={"agent_id": "ag-2", "max_running": 5},
+        headers=HDR_USER,
+    ).status_code == 403          # 非管理员
+    assert client.put(
+        "/agents/chat-concurrency",
+        json={"agent_id": "ghost", "max_running": 5},
+        headers=HDR,
+    ).status_code == 404          # 智能体不存在
+    assert client.delete(
+        "/agents/chat-concurrency",
+        params={"agent_id": "ag-1"},
+        headers=HDR_USER,
+    ).status_code == 403          # 非管理员
+    assert log_calls == []

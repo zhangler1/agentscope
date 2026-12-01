@@ -488,13 +488,18 @@ async def count_reviews_by_status(storage: Any) -> dict[str, int]:
 async def review_status_map(
     storage: Any,
     agent_ids: list[str],
+    *,
+    review_type: str = REVIEW_TYPE_PUBLISH,
 ) -> dict[str, AgentMarketReview]:
-    """批量取审批记录（``/agent/owned`` 附带发布状态用）。
+    """批量取审批记录（列表接口附带发布/删除状态用）。
 
     两步小查询风格：一次 ``id IN`` 拿全部记录，避免逐条查询。
-    只取 ``publish`` 那条（删除审批不影响列表的发布状态展示）。
+    ``review_type`` 指定取哪一类审批：``publish``（默认，发布状态）或
+    ``delete``（删除申请）——两类记录按 ``(agent_id, review_type)``
+    分开存、互不覆盖，删除审批不影响发布状态的取值。
     返回 ``{agent_id: AgentMarketReview}``，不在内的 id 缺席。
     """
+    review_type = _check_review_type(review_type)
     if not agent_ids:
         return {}
     factory = _session_factory(storage)
@@ -505,7 +510,7 @@ async def review_status_map(
             await session.execute(
                 select(AgentMarketReviewRow).where(
                     AgentMarketReviewRow.agent_id.in_(set(agent_ids)),
-                    AgentMarketReviewRow.review_type == REVIEW_TYPE_PUBLISH,
+                    AgentMarketReviewRow.review_type == review_type,
                 ),
             )
         ).scalars().all()

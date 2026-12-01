@@ -37,7 +37,13 @@ from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.storage import AgentData, AsyncSQLAlchemyStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 
-from bocomadp import agents_extend_store, market_review_store, market_store, team_store
+from bocomadp import (
+    agent_operation_log_store,
+    agents_extend_store,
+    market_review_store,
+    market_store,
+    team_store,
+)
 from bocomadp import market_reviewers
 from bocomadp.routers.agent import agent_router
 from bocomadp.routers.market import market_router
@@ -102,6 +108,8 @@ def client(tmp_path, monkeypatch):
             await team_store.ensure_team_tables(storage)
             await market_store.ensure_market_tables(storage)
             await market_review_store.ensure_review_tables(storage)
+            # 发布/删除/审批会追加操作日志，缺表会让写接口 500
+            await agent_operation_log_store.ensure_operation_log_tables(storage)
             # 删除智能体级联清 agents_extend（技能落表），建表与 main.py lifespan 一致
             await agents_extend_store.ensure_agents_extend_tables(storage)
 
@@ -530,8 +538,8 @@ def test_reviews_list_filters_and_content(client):
     _publish(client, HDR_ALICE, a1)
     _publish(client, HDR_USER, a2)
 
-    # 白名单已临时放开：普通用户也能看审批列表
-    assert client.get("/agent/market/reviews", headers=HDR_USER).status_code == 200
+    # 审批接口有 reviewer 角色门禁：普通用户 403，审批人才可看
+    assert client.get("/agent/market/reviews", headers=HDR_USER).status_code == 403
 
     # 待办：两条都在，按申请时间正序（先到先审）
     resp = client.get("/agent/market/reviews", headers=HDR_REVIEWER)
@@ -545,6 +553,19 @@ def test_reviews_list_filters_and_content(client):
     assert first["applicant"] == "张三"
     assert first["status"] == "pending"
     assert first["reviewer"] == ""
+
+    # 列表项给的是智能体简介（payload 实时取），提示词不再出现；
+    # 发布弹窗填的用途介绍单独放在 publish_description
+    assert client.patch(
+        f"/agent/{a1}",
+        json={"description": "智能体一的简介"},
+        headers=HDR_ALICE,
+    ).status_code == 200
+    body = client.get("/agent/market/reviews", headers=HDR_REVIEWER).json()
+    first = next(r for r in body["reviews"] if r["agent_id"] == a1)
+    assert first["description"] == "智能体一的简介"
+    assert first["publish_description"] == _PUB_BODY["description"]
+    assert "system_prompt" not in first
 
     # 拒绝一条后：待办剩一条；rejected 已办带理由与审批人
     assert client.post(
@@ -586,9 +607,9 @@ def test_reviews_list_filters_and_content(client):
 
 
 def test_pending_edit_refreshes_name_but_freezes_archive(client):
-    """待审期间编辑智能体：名称/提示词实时变，发布档案定格不变。
+    """待审期间编辑智能体：名称/简介实时变，发布档案定格不变。
 
-    名称与提示词不落审批表，每次查询从 agents 表现取（审核人看到的
+    名称与简介不落审批表，每次查询从 agents 表现取（审核人看到的
     永远是提交后的最新内容）；发布档案存在审批表里，编辑智能体不会
     改它——只有重新点发布（提交新表单）才覆盖。
     """
@@ -597,21 +618,26 @@ def test_pending_edit_refreshes_name_but_freezes_archive(client):
 
     assert client.patch(
         f"/agent/{agent_id}",
-        json={"name": "改名后", "system_prompt": "改过的提示词"},
+        json={
+            "name": "改名后",
+            "description": "改过的简介",
+            "system_prompt": "改过的提示词",
+        },
         headers=HDR_ALICE,
     ).status_code == 200
 
-    # 审核侧：名称 / 提示词实时
+    # 审核侧：名称 / 简介实时；提示词不再出现在审核视图里
     detail = client.get(
         f"/agent/market/reviews/{agent_id}", headers=HDR_REVIEWER,
     ).json()
     assert detail["name"] == "改名后"
-    assert detail["system_prompt"] == "改过的提示词"
+    assert detail["description"] == "改过的简介"
+    assert "system_prompt" not in detail
     # 发布档案定格：仍是提交时填的表单原值
     assert detail["department"] == _PUB_BODY["department"]
     assert detail["system_name"] == _PUB_BODY["system_name"]
     assert detail["tag"] == _PUB_BODY["tag"]
-    assert detail["description"] == _PUB_BODY["description"]
+    assert detail["publish_description"] == _PUB_BODY["description"]
 
     # 智能体列表同样：publish_info 不受编辑影响，状态仍是 pending
     listed = client.get("/agent/", headers=HDR_ALICE).json()
