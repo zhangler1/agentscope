@@ -36,7 +36,7 @@ from bocomadp.routers.market import market_router
 
 HDR = {"X-User-ID": "tester"}
 REVIEWER = {"X-User-ID": "sunw_94"}
-HEADS = {"login_name": "jinyul", "user_name": "%E5%BC%A0%E4%B8%89"}
+HEADS = {"login-name": "jinyul", "user-name": "%E5%BC%A0%E4%B8%89"}
 _PUB = {
     "department": "网络金融部",
     "system_name": "智能体平台",

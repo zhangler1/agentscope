@@ -26,7 +26,7 @@ ADMIN = "reviewer-1"
 HDR = {"X-User-ID": ADMIN}
 HDR_USER = {"X-User-ID": "test-user"}
 # 操作人姓名头：中文按前端 encodeURIComponent 口径编码
-HEADS = {"login_name": "jinyul", "user_name": "%E5%BC%A0%E4%B8%89"}
+HEADS = {"login-name": "jinyul", "user-name": "%E5%BC%A0%E4%B8%89"}
 
 # 桩 storage 里的智能体名册（agent_id → name）
 _AGENTS = {

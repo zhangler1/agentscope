@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""写接口的操作人身份头（``login_name`` / ``user_name``）。
+"""写接口的操作人身份头（``login-name`` / ``user-name``）。
 
 与 ``X-User-ID``（用户 id，必填）并列的两个**可选**请求头，携带操作人的
 登录名与姓名。不传不报错；传了由写接口落到智能体扩展表
@@ -16,8 +16,8 @@ from urllib.parse import unquote
 from fastapi import Request
 
 #: 请求头名（定死，不做别名兼容）。
-LOGIN_NAME_HEADER = "login_name"
-USER_NAME_HEADER = "user_name"
+LOGIN_NAME_HEADER = "login-name"
+USER_NAME_HEADER = "user-name"
 #: 与 agent_operation_log 列宽一致；超长截断，不因姓名过长让写接口失败。
 _MAX_LEN = 255
 
