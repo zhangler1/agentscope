@@ -186,26 +186,20 @@ async def fetch_overview(
     start_utc: datetime | None = None,
     end_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """总览：不传时间范围为截至当前的存量；传了则统计该区间内的发生量。
+    """总览：智能体三数是截至当前的整体；交互指标按区间统计。
 
-    - 已发布 = 市场名单表 ``agent_market`` 有行（且智能体仍存在）；
-    - 活跃智能体 / 活跃用户 = 建了会话且该会话至少有一条消息；
-    - 调用次数 = 该范围内创建的会话数（方案口径，与按天的会话数同源）。
-    - 传 ``start_utc`` / ``end_utc`` 时各指标改按"区间内创建"统计：
-      ``total_agents`` 取 agents.created_at，``published_agents`` 取
-      **同一批智能体中当前已在市场的数量**（同样以 agents.created_at 为准），
-      其余沿用 sessions.created_at。区间为**双闭区间** ``[start, end]``：
+    - ``total_agents`` = 全部智能体；``published_agents`` = 其中当前在市场
+      名单 ``agent_market`` 有行的；``unpublished_agents = total - published``。
+      三数都不受 ``start`` / ``end`` 影响，恒为截至当前的整体数量；
+    - 活跃智能体 / 活跃用户 = 区间内建了会话且该会话至少有一条消息；
+    - 调用次数 = 区间内创建的会话数（方案口径，与按天的会话数同源），
+      这两类指标一律只算市场名单有行的已发布智能体；
+    - 传 ``start_utc`` / ``end_utc`` 时仅交互指标按"区间内创建"统计，
+      取 ``sessions.created_at``。区间为**双闭区间** ``[start, end]``：
       ``end`` 只写日期时取当天最后一刻（含整天），与按天接口一致。
-    - **发布口径**：只有 ``total_agents`` 统计全部智能体（已发布+未发布）；
-      ``published_agents`` / ``unpublished_agents`` 是它的拆分，其余指标
-      （活跃/调用/按天四项）一律只算市场名单有行的已发布智能体。
-      拆分口径下 ``published_agents`` 恒为 ``total_agents`` 的子集，
-      ``unpublished_agents = total_agents - published_agents`` **恒 ≥ 0**
-      （早前用 market.created_at 统计上架数时，老智能体在区间内上架会
-      算出负数，已改为与 total 同源的创建时间口径）。
 
     存量表天然限制：区间内创建后又被删除的智能体、上架后又被下架的，
-    行已不存在，统计不到——这两项只在"截至当前"口径下才等于真实存量。
+    行已不存在，统计不到。
     """
     engine = _engine_of(storage)
     sessions_t = SessionRow.__table__
@@ -226,11 +220,7 @@ async def fetch_overview(
         return conds
 
     async with engine.connect() as conn:
-        total_stmt = (
-            select(func.count())
-            .select_from(agents_t)
-            .where(*_in_range(agents_t.c.created_at))
-        )
+        total_stmt = select(func.count()).select_from(agents_t)
         if owned is not None:
             total_stmt = total_stmt.where(agents_t.c.id.in_(owned))
         total_agents = int((await conn.execute(total_stmt)).scalar_one())
@@ -238,10 +228,7 @@ async def fetch_overview(
         published_stmt = (
             select(func.count())
             .select_from(agents_t)
-            .where(
-                agents_t.c.id.in_(published_ids),
-                *_in_range(agents_t.c.created_at),
-            )
+            .where(agents_t.c.id.in_(published_ids))
         )
         if owned is not None:
             published_stmt = published_stmt.where(agents_t.c.id.in_(owned))

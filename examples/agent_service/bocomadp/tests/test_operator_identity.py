@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""身份请求头解析单测：只认 login_name/user_name 两个头。"""
+"""身份请求头解析单测：只认 login-name/user-name 两个头。"""
 from __future__ import annotations
 
 from starlette.requests import Request
@@ -20,7 +20,7 @@ def _request(headers: dict[str, str]) -> Request:
 
 def test_headers_read():
     identity = read_operator_identity(
-        _request({"login_name": " zhangsan ", "user_name": " Zhang San "}),
+        _request({"login-name": " zhangsan ", "user-name": " Zhang San "}),
     )
     assert identity.login_name == "zhangsan"
     assert identity.user_name == "Zhang San"
@@ -30,8 +30,8 @@ def test_headers_read():
 def test_percent_encoded_chinese_is_decoded():
     identity = read_operator_identity(
         _request({
-            "login_name": "jinyul",
-            "user_name": "%E5%8B%8B%E9%98%B5%E8%84%9A",
+            "login-name": "jinyul",
+            "user-name": "%E5%8B%8B%E9%98%B5%E8%84%9A",
         }),
     )
     assert identity.login_name == "jinyul"
@@ -40,7 +40,7 @@ def test_percent_encoded_chinese_is_decoded():
 
 def test_blank_and_missing_are_none():
     identity = read_operator_identity(
-        _request({"login_name": "  ", "user_name": ""}),
+        _request({"login-name": "  ", "user-name": ""}),
     )
     assert identity.login_name is None and identity.user_name is None
     assert identity.has_any is False
@@ -49,7 +49,7 @@ def test_blank_and_missing_are_none():
 
 def test_too_long_is_truncated():
     identity = read_operator_identity(
-        _request({"login_name": "x" * 300, "user_name": "y" * 300}),
+        _request({"login-name": "x" * 300, "user-name": "y" * 300}),
     )
     assert len(identity.login_name) == 255
     assert len(identity.user_name) == 255

@@ -31,12 +31,12 @@ from bocomadp.routers.agent import agent_router
 HDR = {"X-User-ID": "tester"}
 # 前端 encodeURIComponent 把中文编成纯 ASCII 头值，后端 unquote 还原。
 HEADS = {
-    "login_name": "jinyul",
-    "user_name": "%E5%BC%A0%E4%B8%89",
+    "login-name": "jinyul",
+    "user-name": "%E5%BC%A0%E4%B8%89",
 }
 HEADS2 = {
-    "login_name": "lisi",
-    "user_name": "%E6%9D%8E%E5%9B%9B",
+    "login-name": "lisi",
+    "user-name": "%E6%9D%8E%E5%9B%9B",
 }
 
 
