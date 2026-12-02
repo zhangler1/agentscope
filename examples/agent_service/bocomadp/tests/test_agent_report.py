@@ -420,21 +420,24 @@ def test_overview_with_range_counts_only_in_range(client):
     c, storage = client
     _seed(storage)
     # 11-24 整天：会话 s1(12:00)/s5(09:00) 两条，都是 ag1/u1；
-    # 智能体与市场行创建于 11-01，不在区间内 → 两项为 0。
+    # 智能体三数与区间无关：3 个智能体、1 个已发布（ag1）、2 个未发布。
     data = _overview_range(
         c,
         REVIEWER,
         start="2026-11-24T00:00:00",
         end="2026-11-25T00:00:00",
     )
-    assert data["total_agents"] == 0
-    assert data["published_agents"] == 0
-    assert data["unpublished_agents"] == 0
+    assert data["total_agents"] == 3
+    assert data["published_agents"] == 1
+    assert data["unpublished_agents"] == 2
     assert data["call_count"] == 2
     assert data["active_agents"] == 1
     assert data["active_users"] == 1
     assert data["start"] is not None and data["end"] is not None
     assert data["start"].endswith("+08:00")
+    stock = _overview(c, REVIEWER)
+    for key in ("total_agents", "published_agents", "unpublished_agents"):
+        assert data[key] == stock[key]
 
 
 def test_date_only_end_includes_whole_day(client):
@@ -507,13 +510,7 @@ def test_overview_range_accepts_offset_and_rejects_bad(client):
 
 
 def test_overview_published_split_never_negative(client):
-    """老智能体在区间内上架：published/unpublished 仍是 total 的拆分。
-
-    早前 published 用 market.created_at（上架时间）统计、total 用
-    agents.created_at（创建时间），两者时间基准不同 → 老智能体在区间内
-    上架时 total=0 / published=1，算出 unpublished=-1。现改为与 total
-    同源（创建时间 + 当前是否在市场），拆分恒成立且恒 ≥ 0。
-    """
+    """总数为全量时，已发布/未发布的拆分与区间无关且恒 ≥ 0。"""
     c, storage = client
 
     async def _seed_old_publish() -> None:
@@ -548,11 +545,10 @@ def test_overview_published_split_never_negative(client):
         start="2026-11-24T00:00:00",
         end="2026-11-25T00:00:00",
     )
-    assert data["total_agents"] == 0
-    assert data["published_agents"] == 0
+    assert data["total_agents"] == 1
+    assert data["published_agents"] == 1
     assert data["unpublished_agents"] == 0
-    assert data["unpublished_agents"] >= 0
-    # 存量口径（不传时间）下它是已发布智能体
+    # 存量口径（不传时间）下三数一致
     stock = _overview(c, REVIEWER)
     assert stock["total_agents"] == 1
     assert stock["published_agents"] == 1

@@ -28,7 +28,7 @@ agent_report_router = APIRouter(prefix="/agent/report", tags=["agent-report"])
 
 @agent_report_router.get(
     "/overview",
-    summary="报表总览（不传时间为存量；传时间统计该区间）",
+    summary="报表总览（智能体三数为截至当前整体；交互指标按区间）",
 )
 async def get_report_overview(
     start: str | None = Query(
@@ -44,10 +44,10 @@ async def get_report_overview(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> dict[str, Any]:
-    """总览：已发布/未发布数、活跃智能体/用户数、调用次数。
+    """总览：智能体总数/已发布/未发布三数恒为截至当前整体，与区间无关；
+    活跃智能体/用户数、调用次数按 ``start``/``end`` 区间统计。
 
-    不传 ``start``/``end`` = 截至当前存量；传了则统计区间内创建/上架/会话量，
-    口径与按天接口一致（双闭区间、北京时间切天）。
+    区间为双闭区间、北京时间切天；不传时交互指标截至当前。
     """
     start_utc = end_utc = None
     if start is not None or end is not None:
