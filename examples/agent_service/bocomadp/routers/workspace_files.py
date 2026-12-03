@@ -165,12 +165,16 @@ async def _scan_workspace_files(
     rel: str,
     depth: int,
     files: list[WorkspaceFileInfo],
+    with_size: bool = True,
 ) -> None:
     """递归收集 ``path`` 下的 ``WorkspaceFileInfo`` 条目。
 
     ``rel`` 是条目相对工作区根的位置，统一用 ``"/"`` 拼接（绝不用后端分隔符），
     使 ``virtual_path`` 在各后端间保持一致。任意层级跳过隐藏项（前导 ``"."``）
     与 ``_EXCLUDED_DIRS``；``depth`` 达到 ``_MAX_SCAN_DEPTH`` 后停止递归。
+
+    ``with_size=False`` 时**不统计文件大小**（``size`` 恒为 0）：大小要走一次
+    沙箱 ``wc -c`` exec，大批量列目录时代价很高，列表类接口可关掉。
     """
     try:
         entries = await backend.list_dir(path)
@@ -190,6 +194,7 @@ async def _scan_workspace_files(
                     entry_rel,
                     depth + 1,
                     files,
+                    with_size=with_size,
                 )
             continue
         mtime = await backend.stat_mtime(entry_path)
@@ -198,10 +203,13 @@ async def _scan_workspace_files(
             modified = datetime.fromtimestamp(mtime, tz=UTC).strftime(
                 "%Y-%m-%d %H:%M:%S",
             )
+        size = 0
+        if with_size:
+            size = await _stat_size(backend, entry_path) or 0
         files.append(
             WorkspaceFileInfo(
                 virtual_path=f"{WORKSPACE_VIRTUAL_PREFIX}/{entry_rel}",
-                size=await _stat_size(backend, entry_path) or 0,
+                size=size,
                 modified=modified,
             ),
         )

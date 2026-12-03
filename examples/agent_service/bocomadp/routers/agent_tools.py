@@ -97,6 +97,40 @@ _HIDDEN_PROJECT_TOOLS: frozenset[str] = frozenset(
      "echo", "get_current_time"},
 )
 
+#: 工具改名前的历史名 → 当前 canonical 名。
+#: 检索工具的运行时名由"跨知识搜索"改为"混合搜索"（与 ``enterprise.py`` 的
+#: 企业工具名表一致）；存量白名单文件与前端缓存里仍是旧名，这里做一次
+#: 归一，保证改名后老配置继续生效。
+_LEGACY_TOOL_ALIASES: dict[str, str] = {
+    "跨知识搜索": "cross_search",
+}
+
+
+def _normalize_legacy_tool_name(name: str) -> str:
+    """把工具改名前的历史名换成当前运行时名。
+
+    Args:
+        name (str): 白名单里存的名字。
+
+    Returns:
+        str: 归一后的运行时名；不是历史名则原样返回。
+    """
+    canonical = _LEGACY_TOOL_ALIASES.get(name)
+    if not canonical:
+        return name
+    try:
+        from ..tools.enterprise import _CANONICAL_TO_CN
+        from ..tools._naming import tool_name as _tool_name
+
+        return _tool_name(_CANONICAL_TO_CN[canonical], canonical)
+    except Exception:  # noqa: BLE001 —— 企业工具不可用时按 canonical 兜底
+        logger.warning(
+            "legacy tool name normalize failed (%s), fallback to %s",
+            name,
+            canonical,
+        )
+        return canonical
+
 # ------------------------------------------------------------------
 # Tool whitelist store
 # ------------------------------------------------------------------
@@ -162,8 +196,10 @@ def load_tool_whitelists() -> None:
                 continue
             # 归一化历史小写 builtin 名（bash → Bash 等），其余名字保留：
             # 智能体工厂的白名单含工厂工具名，它们不在 M 内，需原样保留。
+            # 再把工具改名前的历史名换成当前运行时名（存量白名单兼容）。
             _tool_whitelists[aid] = [
-                canonical_tool_name(str(n)) for n in names
+                _normalize_legacy_tool_name(canonical_tool_name(str(n)))
+                for n in names
             ]
         logger.info(
             "loaded %d agent tool whitelists from %s",
@@ -418,7 +454,11 @@ def _resolve_configurable_name(
     Accepts both Chinese and English tool names (e.g. ``"利率查询"`` or
     ``"interest_rate"``) and returns the actual runtime name present in
     *configurable*.  Returns ``None`` if no match.
+
+    工具改名前的历史名（如 ``"跨知识搜索"``）也会被接受，便于前端缓存与
+    存量白名单继续生效。
     """
+    raw_name = _LEGACY_TOOL_ALIASES.get(raw_name, raw_name)
     if raw_name in configurable:
         return raw_name
     from ..tools.enterprise import _NAME_TO_CANONICAL, _CANONICAL_TO_CN

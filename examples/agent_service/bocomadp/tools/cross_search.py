@@ -353,6 +353,7 @@ async def search_cross_backend(
     *,
     agent_config: AgentCrossSearchConfig | None = None,
     refs: list[Any] | None = None,
+    request_refs: list[tuple[str, str]] | None = None,
 ) -> str:
     """按 owner 分组多次调网关并合并结果。
 
@@ -360,6 +361,10 @@ async def search_cross_backend(
     因此"自己的空间 + 多个被引用者的空间"无法在单次报文表达。这里把
     引用按 ``owner_user_code`` 归组，每组用各自的 userCode 调一次网关，
     结果直接 extend 合并（标签 / rerank 等其余参数各组共用）。
+
+    ``request_refs`` 是**请求级**知识空间引用（消息里的 ``@kn:<space>#<user>``）。
+    它非空时**只用这些空间**：智能体默认空间与引用登记表里的空间都不参与
+    （方案 A：带引用即不叠加默认空间）。为空时行为与现状完全一致。
     """
     config = get_cross_search_config()
     if not config.api_url:
@@ -371,15 +376,21 @@ async def search_cross_backend(
             "cross_search.caller is required. 请在 config.yaml 中配置。",
         )
 
-    # 1) 分组：自己的空间 + 引用的空间（按 owner_user_code 归组）
+    # 1) 分组：请求级引用优先；否则自己的空间 + 引用表的空间（按 owner 归组）
     groups: list[tuple[str, list[str]]] = []
-    if agent_config is not None and agent_config.space_code_list:
-        self_user_code = agent_config.user_code or config.user_code
-        groups.append((self_user_code, list(agent_config.space_code_list)))
-    by_owner: dict[str, list[str]] = {}
-    for r in (refs or []):
-        by_owner.setdefault(r.owner_user_code, []).append(r.space_code)
-    groups.extend(by_owner.items())
+    if request_refs:
+        by_request_owner: dict[str, list[str]] = {}
+        for space_code, owner_user_code in request_refs:
+            by_request_owner.setdefault(owner_user_code, []).append(space_code)
+        groups.extend(by_request_owner.items())
+    else:
+        if agent_config is not None and agent_config.space_code_list:
+            self_user_code = agent_config.user_code or config.user_code
+            groups.append((self_user_code, list(agent_config.space_code_list)))
+        by_owner: dict[str, list[str]] = {}
+        for r in (refs or []):
+            by_owner.setdefault(r.owner_user_code, []).append(r.space_code)
+        groups.extend(by_owner.items())
 
     # 2) 逐个 owner 调一次网关，合并结果
     all_results: list[dict[str, Any]] = []
@@ -418,6 +429,25 @@ async def _safe_load_refs() -> list[Any]:
         return []
 
 
+def _load_request_refs() -> list[tuple[str, str]]:
+    """读取本次请求的 ``@kn:`` 知识空间引用（无则空列表）。
+
+    延迟导入中间件模块，避免与 ``bocomadp.middleware`` 形成导入环。
+    """
+    try:
+        from ..middleware.deep_research_context import get_requested_refs
+    except Exception:  # pragma: no cover - 中间件不可用时降级
+        return []
+    try:
+        return get_requested_refs()
+    except Exception as exc:  # pragma: no cover - 读失败不影响主搜索
+        logger.warning(
+            "CrossSearchRefs: failed to read request refs: %s",
+            exc,
+        )
+        return []
+
+
 async def _cross_search_tool_impl(keyword: str) -> str:
     """跨知识搜索
 
@@ -438,6 +468,7 @@ async def _cross_search_tool_impl(keyword: str) -> str:
     """
     agent_config = await _get_agent_cross_search_config()
     refs = await _safe_load_refs()
+    request_refs = _load_request_refs()
 
     if agent_config is not None:
         logger.info(
@@ -453,6 +484,7 @@ async def _cross_search_tool_impl(keyword: str) -> str:
             keyword,
             agent_config=agent_config,
             refs=refs,
+            request_refs=request_refs,
         )
     except httpx.TimeoutException:
         logger.error("Cross search request timed out.", exc_info=True)
@@ -478,7 +510,7 @@ if FunctionTool is not None and ToolMiddlewareBase is not None:
         _cross_search_tool_impl,
         # 工具名默认中文（行内网关）；行外 DeepSeek 等 API 强校验
         # ^[a-zA-Z0-9_-]+$，设置 BOCOMADP_TOOL_ASCII_NAMES=1 切 ASCII。
-        name=tool_name("跨知识搜索", "cross_search"),
+        name=tool_name("混合搜索", "cross_search"),
         is_read_only=True,
     )
 else:

@@ -14,6 +14,7 @@ import os
 from agentscope.middleware import MiddlewareBase
 
 from .custom_prompt import CustomPromptMiddleware
+from .deep_research_prompt import DeepResearchPromptMiddleware
 from .interrupt_guard import InterruptGuardMiddleware
 from .slot_release import SlotReleaseMiddleware
 from .tool_call_repair import ToolCallRepairMiddleware
@@ -46,6 +47,9 @@ async def build_enterprise_middlewares(
         # 合法），main.py 的 build_agent_middlewares 还会把它提到最外层。
         ToolCallRepairMiddleware(),
         CustomPromptMiddleware(),
+        # 深度研究：把本次请求的研究配置 / @kn 知识空间追加到 system prompt
+        # 末尾（排在 CustomPromptMiddleware 之后，避免被整体覆盖丢掉）。
+        DeepResearchPromptMiddleware(),
     ]
 
     # 工具超长输出 Redis 持久化(复刻 Claude Code):配置实时读
