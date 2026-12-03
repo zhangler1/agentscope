@@ -4,9 +4,9 @@
 覆盖（走真实 HTTP / 真 SQLite storage，模式与 test_agent_routes_integration
 一致）：
 
-1. GET /agent/owned   —— 严格归属隔离：
-   - 团长 / 普通智能体在，`is_team` 标记正确；自建成员独属其团不返回；
-   - 别人的智能体、source='team' 的派生 worker 不出现；
+1. GET /agent/owned   —— 个人精品（本人 + 已审批上架）隔离：
+   - 上架的团长 / 普通智能体在，`is_team` 标记正确；自建成员独属其团不返回；
+   - 别人的、未上架的、source='team' 的派生 worker、平台手动插入的都不出现；
 2. GET /agent/market  —— 市场列表（**名单表语义**：agent_market 有行
    = 在市场，user_id 不再承载"平台"语义）：
    - 名单内全部出现（含 source='team' 的 worker，无 source 筛选）；
@@ -185,7 +185,7 @@ def client(tmp_path, tmp_path_factory, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 1) GET /agent/owned —— 严格归属隔离
+# 1) GET /agent/owned —— 个人精品（本人 + 已上架）
 # ---------------------------------------------------------------------------
 
 
@@ -199,6 +199,9 @@ def test_owned_returns_own_agents_with_team_markers(client):
     leader_id = _create(client, HDR_USER, name="leader", is_team=True)
     member_id = _create(client, HDR_USER, name="member", parent_agent_id=leader_id)
     solo_id = _create(client, HDR_USER, name="solo")
+    # 个人精品口径：必须走完审批上架才出现在 /owned
+    _publish_and_decide(client, leader_id, HDR_USER, "approve")
+    _publish_and_decide(client, solo_id, HDR_USER, "approve")
 
     resp = client.get("/agent/owned", headers=HDR_USER)
     assert resp.status_code == 200
@@ -218,9 +221,11 @@ def test_owned_returns_own_agents_with_team_markers(client):
 
 
 def test_owned_excludes_others_and_team_workers(client, tmp_path):
-    _create(client, HDR_USER, name="mine")
+    mine_id = _create(client, HDR_USER, name="mine")
+    _publish_and_decide(client, mine_id, HDR_USER, "approve")
     # 别人的智能体（就算将来共享给我，也不属于"我名下"）
     alice_id = _create(client, HDR_ALICE, name="alice-agent")
+    _publish_and_decide(client, alice_id, HDR_ALICE, "approve")
     # source='team' 的派生 worker（运行时生成，非用户资产）
     storage = client.app.state.storage
     _run(
@@ -243,7 +248,8 @@ def test_owned_excludes_others_and_team_workers(client, tmp_path):
 
 def test_owned_pagination(client):
     for i in range(5):
-        _create(client, HDR_USER, name=f"a{i}")
+        aid = _create(client, HDR_USER, name=f"a{i}")
+        _publish_and_decide(client, aid, HDR_USER, "approve")
     resp = client.get("/agent/owned", params={"pageNum": 2, "pageSize": 2}, headers=HDR_USER)
     assert resp.status_code == 200
     body = resp.json()
@@ -1154,3 +1160,143 @@ def test_agent_list_carries_publish_status(client):
     resp = client.get("/agent/", params={"pageSize": 50}, headers=HDR_ALICE)
     by_id = {a["id"]: a for a in resp.json()["agents"]}
     assert by_id[published]["publish_status"] == "approved"
+
+
+# ---------------------------------------------------------------------------
+# 新增：来源标识 entry_type + /owned 个人精品口径
+# ---------------------------------------------------------------------------
+
+
+def test_insert_market_entry_defaults_to_platform(client):
+    """运营手动插行（不传 entry_type）落 platform。"""
+    aid = _create(client, HDR_USER, name="platform-default")
+    _run(market_store.insert_market_entry(client.app.state.storage, aid, tag="平台标签"))
+    entry = _run(market_store.get_market_entry(client.app.state.storage, aid))
+    assert entry is not None
+    assert entry.entry_type == "platform"
+
+
+def test_approve_writes_published(client):
+    """审批通过上架的行写 published。"""
+    aid = _create(client, HDR_ALICE, name="published-entry")
+    _publish_and_decide(client, aid, HDR_ALICE, "approve")
+    entry = _run(market_store.get_market_entry(client.app.state.storage, aid))
+    assert entry is not None
+    assert entry.entry_type == "published"
+
+
+def test_market_filters_by_entry_type(client):
+    """市场列表/精选按 entry_type 过滤，不传仍返回全部。"""
+    plat = _create(client, HDR_USER, name="plat-filter")
+    pub = _create(client, HDR_ALICE, name="pub-filter")
+    _run(market_store.insert_market_entry(client.app.state.storage, plat))
+    _publish_and_decide(client, pub, HDR_ALICE, "approve")
+
+    all_ids = {
+        a["id"] for a in client.get("/agent/market", params={"pageSize": 50}).json()["agents"]
+    }
+    assert plat in all_ids and pub in all_ids
+    plat_ids = {
+        a["id"]
+        for a in client.get(
+            "/agent/market", params={"entry_type": "platform", "pageSize": 50},
+        ).json()["agents"]
+    }
+    assert plat_ids == {plat}
+    pub_ids = {
+        a["id"]
+        for a in client.get(
+            "/agent/market", params={"entry_type": "published", "pageSize": 50},
+        ).json()["agents"]
+    }
+    assert pub_ids == {pub}
+    feat_ids = {
+        a["id"]
+        for a in client.get(
+            "/agent/market/featured", params={"entry_type": "platform", "top": 50},
+        ).json()["agents"]
+    }
+    assert feat_ids == {plat}
+
+
+def test_owned_only_own_published(client):
+    """/owned 只回本人已上架：草稿、pending、平台插入、别人的都不出现。"""
+    mine_pub = _create(client, HDR_USER, name="mine-pub")
+    mine_draft = _create(client, HDR_USER, name="mine-draft")
+    mine_pending = _create(client, HDR_USER, name="mine-pending")
+    mine_plat = _create(client, HDR_USER, name="mine-plat")
+    other_pub = _create(client, HDR_ALICE, name="other-pub")
+
+    _publish_and_decide(client, mine_pub, HDR_USER, "approve")
+    assert client.post(
+        f"/agent/market/{mine_pending}/publish", json=_PUB_BODY, headers=HDR_USER,
+    ).status_code == 200
+    _run(market_store.insert_market_entry(client.app.state.storage, mine_plat))
+    _publish_and_decide(client, other_pub, HDR_ALICE, "approve")
+
+    resp = client.get("/agent/owned", headers=HDR_USER)
+    assert resp.status_code == 200
+    body = resp.json()
+    ids = {a["id"] for a in body["agents"]}
+    assert ids == {mine_pub}
+    assert body["total"] == 1
+    assert body["agents"][0]["publish_status"] == "approved"
+
+
+def test_republish_replaces_platform_entry_with_published(client):
+    """平台精品再走发布审批：publish 删旧行，approve 插 published 行。"""
+    storage = client.app.state.storage
+    aid = _create(client, HDR_USER, name="plat-to-pub")
+    _run(market_store.insert_market_entry(storage, aid))
+    assert _run(market_store.get_market_entry(storage, aid)).entry_type == "platform"
+
+    assert client.post(
+        f"/agent/market/{aid}/publish", json=_PUB_BODY, headers=HDR_USER,
+    ).status_code == 200
+    assert _run(market_store.get_market_entry(storage, aid)) is None
+    assert client.post(
+        f"/agent/market/reviews/{aid}/approve", headers=HDR_REVIEWER,
+    ).status_code == 200
+    assert _run(market_store.get_market_entry(storage, aid)).entry_type == "published"
+
+
+def test_market_name_filter(client):
+    """市场列表 name 模糊：大小写不敏感子串，与分页/来源叠加，total 过滤后计数。"""
+    a = _create(client, HDR_USER, name="Alpha-Trading")
+    b = _create(client, HDR_ALICE, name="beta-assistant")
+    _run(market_store.insert_market_entry(client.app.state.storage, a))
+    _publish_and_decide(client, b, HDR_ALICE, "approve")
+
+    resp = client.get("/agent/market", params={"name": "TRADING"}, headers=HDR_USER)
+    assert resp.status_code == 200
+    assert [x["id"] for x in resp.json()["agents"]] == [a]
+    assert resp.json()["total"] == 1
+
+    resp = client.get("/agent/market", params={"name": "  "}, headers=HDR_USER)
+    assert resp.json()["total"] == 2  # 全空白不过滤
+    resp = client.get(
+        "/agent/market",
+        params={"name": "beta", "entry_type": "published", "pageSize": 1},
+        headers=HDR_USER,
+    )
+    assert [x["id"] for x in resp.json()["agents"]] == [b]
+    assert resp.json()["total"] == 1
+
+
+def test_owned_name_filter(client):
+    """/owned name 模糊：大小写不敏感子串，total 过滤后计数。"""
+    a = _create(client, HDR_USER, name="Alpha-Trading")
+    b = _create(client, HDR_USER, name="beta-assistant")
+    _publish_and_decide(client, a, HDR_USER, "approve")
+    _publish_and_decide(client, b, HDR_USER, "approve")
+
+    resp = client.get("/agent/owned", params={"name": "trading"}, headers=HDR_USER)
+    assert resp.status_code == 200
+    assert [x["id"] for x in resp.json()["agents"]] == [a]
+    assert resp.json()["total"] == 1
+
+    resp = client.get("/agent/owned", params={"name": "NO-MATCH"}, headers=HDR_USER)
+    assert resp.json()["agents"] == []
+    assert resp.json()["total"] == 0
+    resp = client.get("/agent/owned", params={"name": "   "}, headers=HDR_USER)
+    assert resp.json()["total"] == 2  # 全空白不过滤

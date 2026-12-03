@@ -139,6 +139,8 @@ async def set_agent_concurrency(
 
     # 3. 失效 Manager 进程内缓存（新配置立即生效）
     _invalidate_manager_cache(request, agent_id)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
 
     logger.info(
         "agent_concurrency: %s -> max_active_pods=%d (redis_synced=%s)",
@@ -169,6 +171,8 @@ async def reset_agent_concurrency(
     await pg_delete(agent_id)
     await redis_delete(agent_id)
     _invalidate_manager_cache(request, agent_id)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
 
     logger.info("agent_concurrency: %s -> reset to default", agent_id)
     return {

@@ -170,12 +170,15 @@ def _agent_name_snapshot(row: AgentRow | None) -> str:
     return str(data.get("name", ""))
 
 
-async def _market_agent_rows(storage: StorageBase) -> list[AgentRow]:
+async def _market_agent_rows(
+    storage: StorageBase,
+    entry_type: str | None = None,
+) -> list[AgentRow]:
     """市场可见的 agents 行（updated_at 倒序），范围 = agent_market 名单。
 
-    两步小查询：先拿 ``agent_market`` 全部名单 id，再按 ``id IN 名单``
-    查 agents 本体。**不做防御性过滤**——名单完全由运营手动维护 +
-    owner 发布构成，放进去什么就展示什么。
+    两步小查询：先拿 ``agent_market`` 名单 id，再按 ``id IN 名单``
+    查 agents 本体。``entry_type`` 不传时用全部名单；传 ``platform`` /
+    ``published`` 时只取对应来源。不做其他防御性过滤。
     返回完整 ORM 行（名称在 ``payload["data"]["name"]``，
     框架 mapper 的存储契约：payload = record.model_dump 去掉
     id/created_at/updated_at/user_id/source 后的剩余部分，即
@@ -185,7 +188,9 @@ async def _market_agent_rows(storage: StorageBase) -> list[AgentRow]:
     if factory is None:
         return []
     market_ids = {
-        e.agent_id for e in await list_market_entries(storage)
+        e.agent_id
+        for e in await list_market_entries(storage)
+        if entry_type is None or e.entry_type == entry_type
     }
     if not market_ids:
         return []
@@ -319,6 +324,20 @@ async def list_market_agents(
             "不传则全部返回（tag='' 表示未打标）。"
         ),
     ),
+    entry_type: str | None = Query(
+        default=None,
+        description=(
+            "按来源筛选：platform = 运营手动插入的平台精品，"
+            "published = 审批通过上架的个人智能体；不传返回全部。"
+        ),
+    ),
+    name: str | None = Query(
+        default=None,
+        description=(
+            "按智能体名称模糊匹配（不区分大小写，子串匹配）。"
+            "不传 / 空串 / 全空白不过滤；`total` 按过滤后计数。"
+        ),
+    ),
     page_num: int = Query(
         default=1,
         ge=1,
@@ -340,14 +359,21 @@ async def list_market_agents(
     ``pageSize`` 不设上限：调用方传足够大的值即可一次取回全量，用
     ``total`` 核对是否取全；不传仍按默认 10 条分页。
     """
-    rows = await _market_agent_rows(storage)
+    rows = await _market_agent_rows(storage, entry_type)
     entries = await _entry_map(storage)
     heats = await _session_heat(storage, {r.id for r in rows})
+
+    # 名称模糊：与 GET /agent/ 的 name 参数同口径（大小写不敏感子串），
+    # 与 tag 过滤叠加、在分页之前完成，total 按过滤后计数。
+    keyword = name.strip().casefold() if name and name.strip() else None
 
     items: list[MarketAgentView] = []
     for row in rows:
         t = entries[row.id].tag if row.id in entries else ""
         if tag is not None and t != tag:
+            continue
+        data = row.payload.get("data", {}) if isinstance(row.payload, dict) else {}
+        if keyword is not None and keyword not in str(data.get("name", "")).casefold():
             continue
         items.append(
             _row_to_view(row, entries.get(row.id), heats.get(row.id, 0)),
@@ -373,6 +399,12 @@ async def featured_market_agents(
         le=50,
         description="取前 N 个，默认 4（可传 3）。",
     ),
+    entry_type: str | None = Query(
+        default=None,
+        description=(
+            "按来源筛选：platform / published；不传返回全部名单。"
+        ),
+    ),
     storage: StorageBase = Depends(get_storage),
 ) -> MarketListResponse:
     """精选推荐：按实时热度（sessions 会话数）倒序取前 N。
@@ -384,7 +416,7 @@ async def featured_market_agents(
       保证顺序稳定、页面不空窗；
     - 取不满 N 个就返回实际条数。
     """
-    rows = await _market_agent_rows(storage)
+    rows = await _market_agent_rows(storage, entry_type)
     entries = await _entry_map(storage)
     heats = await _session_heat(storage, {r.id for r in rows})
 
@@ -1083,9 +1115,9 @@ async def approve_market_review(
             storage,
             operation_type=OP_DELETE,
             operation_content=(
-                "审批通过后真删智能体"
+                "智能体已删除"
                 if purged
-                else "审批通过删除申请，但智能体未找到、未真删"
+                else "智能体未找到，删除失败"
             ),
             agent_id=agent_id,
             agent_name=agent_name_snap,
@@ -1108,6 +1140,7 @@ async def approve_market_review(
                 "system_name": review.system_name,
                 "description": review.description,
             },
+            entry_type="published",
         )
     chat_concurrency_config.invalidate_approval(agent_id)
     log_audit(

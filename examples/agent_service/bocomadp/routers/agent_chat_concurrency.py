@@ -140,6 +140,8 @@ async def set_chat_concurrency(
     runtime_synced = await chat_concurrency_config.set_runtime(
         body.agent_id, body.max_running,
     )
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, body.agent_id)
 
     logger.info(
         "agent_chat_concurrency: %s -> max_running=%d (runtime_synced=%s)",
@@ -234,6 +236,8 @@ async def delete_chat_concurrency(
     old_limit, _old_source = await chat_concurrency_config.get_effective(agent_id)
 
     await chat_concurrency_config.clear_agent_config(agent_id)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
 
     logger.info("agent_chat_concurrency: %s -> reset to default limit 1", agent_id)
     operator = read_operator_identity(request)

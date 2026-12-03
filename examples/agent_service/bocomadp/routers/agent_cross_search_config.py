@@ -92,6 +92,8 @@ async def set_agent_cross_search_config(
     owner_id, _ = resolved
 
     await cross_search_config_upsert(owner_id, agent_id, body)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人配置跨知识搜索留痕
     log_audit(
         user_id,
@@ -128,6 +130,8 @@ async def reset_agent_cross_search_config(
     owner_id, _ = resolved
 
     deleted = await cross_search_config_delete(owner_id, agent_id)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人重置跨知识搜索留痕
     log_audit(
         user_id,

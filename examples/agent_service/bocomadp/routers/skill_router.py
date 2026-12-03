@@ -551,6 +551,8 @@ async def _record_installed_skill(
     Note:
         失败只打 warning —— 记录失败不该影响安装结果（技能已经落盘）。
     """
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     ref = {"type": SKILL_TYPE_SKILLHUB, "name": f"{namespace}:{name}"}
     try:
         if await list_agent_skills(storage, agent_id) is not None:

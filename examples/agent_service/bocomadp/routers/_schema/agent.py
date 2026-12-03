@@ -74,7 +74,7 @@ class CopyAgentRequest(BaseModel):
     name: str | None = Field(
         default=None,
         description=(
-            "新智能体名；缺省为 '<源名> 副本'。允许与已有智能体重名。"
+            "新智能体名；缺省为 '<源名> 副本'。不允许与库里任何智能体重名。"
         ),
     )
 
@@ -310,13 +310,15 @@ class ListAgentsResponse(BaseModel):
 
 
 class OwnedAgentView(BaseModel):
-    """一条"我名下拥有"的智能体视图（``GET /agent/owned``）。
+    """一条"我名下已发布上架"的智能体视图（``GET /agent/owned``）。
 
     与 ``GET /agent/``（可见性视图：自己的 + 别人共享给我的 + 隐藏
-    自建成员）不同，本视图是**纯归属清单**：只含 ``user_id=调用者``
-    且 ``source='user'`` 的记录——共享进来的别人的智能体不出现，
-    ``source='team'`` 的派生 worker 不出现，**专家团自建成员也不
-    返回**（成员独属其团，明细走 ``GET /agent/?parent_agent_id=``）。
+    自建成员）不同，本视图是**个人精品清单**：只含 ``user_id=调用者``、
+    ``source='user'``、且市场名单行 ``entry_type='published'`` 的记录——
+    共享进来的别人的智能体不出现，``source='team'`` 的派生 worker 不出现，
+    **专家团自建成员也不返回**（成员独属其团，明细走
+    ``GET /agent/?parent_agent_id=``）。草稿、审核中、被驳回、平台手动
+    插入的智能体都不出现。
     """
 
     id: str = Field(description="智能体 id。")
@@ -348,9 +350,7 @@ class OwnedAgentView(BaseModel):
     publish_status: str = Field(
         default="not_submitted",
         description=(
-            "发布/审批状态：not_submitted（从未提交）/ pending（审核中）"
-            "/ approved（已上架市场）/ rejected（已拒绝）。已在市场的"
-            "智能体（含平台内置手动上架）恒为 approved。"
+            "发布状态：本接口只返回已上架的智能体，故此字段恒为 approved。"
         ),
     )
     delete_status: str = Field(

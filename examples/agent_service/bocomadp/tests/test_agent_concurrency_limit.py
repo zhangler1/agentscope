@@ -100,7 +100,9 @@ def _mark_approved(storage, *agent_ids: str) -> None:
     """写市场名单行 = 审核通过（与 approve 上架同一凭证）。"""
     async def _go():
         for aid in agent_ids:
-            await market_store.insert_market_entry(storage, aid)
+            await market_store.insert_market_entry(
+                storage, aid, entry_type="published",
+            )
 
     _run(_go())
 

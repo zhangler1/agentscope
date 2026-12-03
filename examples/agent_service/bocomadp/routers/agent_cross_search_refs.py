@@ -133,6 +133,8 @@ async def set_cross_search_refs(
     ]
 
     await cross_search_ref_sync(owner_id, agent_id, refs)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人同步引用知识空间留痕
     log_audit(
         user_id,

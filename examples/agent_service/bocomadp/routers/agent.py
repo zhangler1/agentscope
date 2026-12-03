@@ -25,6 +25,7 @@ from agentscope.app.deps import (
 )
 from bocomadp import chat_concurrency_config, role_store
 from bocomadp.agent_delete_service import purge_agent_completely
+from bocomadp.agent_name_guard import ensure_agent_name_available
 from bocomadp.agent_operation_log_store import (
     OP_CONCURRENCY,
     OP_CREATE,
@@ -788,6 +789,13 @@ async def list_agents(
     summary="List agents strictly owned by the caller (user isolation)",
 )
 async def list_owned_agents(
+    name: str | None = Query(
+        default=None,
+        description=(
+            "按智能体名称模糊匹配（不区分大小写，子串匹配）。"
+            "不传 / 空串 / 全空白不过滤；`total` 按过滤后计数。"
+        ),
+    ),
     page_num: int = Query(
         default=1,
         ge=1,
@@ -804,7 +812,7 @@ async def list_owned_agents(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> ListOwnedAgentsResponse:
-    """返回**本人名下拥有**的智能体清单（严格用户隔离）。
+    """返回**本人名下已发布上架**的智能体清单（个人精品页，严格用户隔离）。
 
     与 ``GET /agent/``（可见性视图）的差异：
 
@@ -816,6 +824,8 @@ async def list_owned_agents(
       ``GET /agent/?parent_agent_id={团长id}`` 名册接口。
       ``parent_agent_id`` / ``is_self_built`` 字段保留但恒为 ``null``
       （响应结构不变，前端按 ``is_team`` 渲染团卡片即可）。
+    - **只回审批通过上架的**：市场名单行 ``entry_type='published'`` 才返回；
+      草稿、审核中、被驳回、运营手动插入的平台精品都不出现。
 
     Args:
         page_num (`int`): 页码，1-based。
@@ -828,6 +838,13 @@ async def list_owned_agents(
     """
     records = await storage.list_agents(user_id)
     teams = await list_teams(storage, user_id)
+    from bocomadp.market_store import list_market_entries
+
+    market_entries = [
+        e for e in await list_market_entries(storage)
+        if e.entry_type == "published"
+    ]
+    published_ids = {e.agent_id for e in market_entries}
     # updated_at 倒序（与 GET /agent/ 的展示习惯一致）；团队标记一次
     # list_teams 全量算好，避免每条记录各查一遍关系表。
     # 自建成员独属其团，不在归属清单里与团长/独立智能体并列——
@@ -835,10 +852,17 @@ async def list_owned_agents(
     member_ids: set[str] = {
         m for t in teams for m in t.member_ids  # noqa: C416
     }
+    # 名称模糊：与 GET /agent/ 的 name 参数同口径（大小写不敏感子串），
+    # 与上架过滤叠加、在分页之前完成，total 按过滤后计数。
+    keyword = name.strip().casefold() if name and name.strip() else None
+
     items: list[OwnedAgentView] = []
     owned_ids: list[str] = []
     for record in sorted(records, key=lambda r: r.updated_at, reverse=True):
-        if record.id in member_ids:
+        # 个人精品口径：本人 + 审批上架（名单行 entry_type='published'）
+        if record.id not in published_ids or record.id in member_ids:
+            continue
+        if keyword is not None and keyword not in record.data.name.casefold():
             continue
         owned_ids.append(record.id)
         items.append(
@@ -854,13 +878,11 @@ async def list_owned_agents(
                 updated_at=record.updated_at,
             ),
         )
-    # 发布/审批状态批量附带（"我的智能体"页渲染状态标签用）：
-    # 两步小查询——审批表一次 id IN + 市场名单一次全量（表小，内存过滤），
-    # 不逐条查询。已在市场（含平台内置手动上架）恒为 approved。
+    # 发布档案批量附带（个人精品页用）：名单已在上面按 published 取过，
+    # 这里只做内存映射；审批表一次 id IN，不逐条查询。
     from bocomadp.market_review_store import STATUS_APPROVED, STATUS_PENDING
     from bocomadp.market_review_store import STATUS_REJECTED
     from bocomadp.market_review_store import review_status_map
-    from bocomadp.market_store import list_market_entries
 
     status_map = await review_status_map(storage, owned_ids)
     # 删除审批单独批量取一次：只有"在途"才标 pending，其余空串。
@@ -869,11 +891,7 @@ async def list_owned_agents(
         owned_ids,
         review_type=REVIEW_TYPE_DELETE,
     )
-    market_map = {
-        e.agent_id: e
-        for e in await list_market_entries(storage)
-        if e.agent_id in set(owned_ids)
-    }
+    market_map = {e.agent_id: e for e in market_entries}
     for item in items:
         delete_review = delete_map.get(item.id)
         if (
@@ -1003,6 +1021,7 @@ async def create_agent(
                 f"Member of team led by {leader.data.name}."
             )
 
+    await ensure_agent_name_available(storage, body.name)
     try:
         data = AgentData(
             name=body.name,
@@ -1113,8 +1132,8 @@ async def copy_agent(
     只打 warning，读侧会回源沙箱），不影响复制结果。
 
     权限：可读即可复制（:meth:`ResourceAccessService.resolve_agent`），
-    不可见 → 404。命名：``body.name`` 缺省为 ``"<源名> 副本"``，允许与
-    已有智能体重名。
+    不可见 → 404。命名：``body.name`` 缺省为 ``"<源名> 副本"``；不允许与
+    库里任何智能体重名，重名 → 409。
 
     Args:
         agent_id (`str`):
@@ -1148,6 +1167,7 @@ async def copy_agent(
     payload = {**src.data.model_dump(exclude={"id"}), "id": new_id}
     new_name = (body.name or "").strip()
     payload["name"] = new_name or f"{src.data.name} 副本"
+    await ensure_agent_name_available(storage, payload["name"])
 
     await storage.upsert_agent(
         user_id,
@@ -1325,6 +1345,13 @@ async def update_agent(
     # 否则会被 merge 进本体字段导致校验失败。
     creator_login = updates.pop("login_name", None)
     creator_name = updates.pop("user_name", None)
+
+    if "name" in updates and updates["name"] != existing.data.name:
+        await ensure_agent_name_available(
+            storage,
+            updates["name"],
+            exclude_agent_id=existing.id,
+        )
 
     updated_agent = await build_updated_agent(
         storage,
@@ -1772,6 +1799,8 @@ async def set_team_config(
             if state.plan.leader_agent_id == agent_id:
                 await session_service.delete_team(owner_id, state.team_id)
                 await delete_state(storage, state.team_id)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     return await get_team_config(agent_id, user_id, access, storage)
 
 
@@ -1833,6 +1862,8 @@ async def set_collaboration_mode(
     rel.collaboration_mode = body.collaboration_mode
     _validate_workflow_plan(rel)
     await upsert_team(storage, rel)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     if body.collaboration_mode == "free_handoff":
         # Drop any running orchestration so the next run uses the legacy
         # free-handoff toolset.
@@ -1939,6 +1970,8 @@ async def remove_team_member(
     # to merely unlink under scheme B.
     await session_service.delete_agent(owner_id, member_id)
     await upsert_team(storage, rel)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     return await get_team_config(agent_id, user_id, access, storage)
 
 
@@ -2014,6 +2047,8 @@ async def set_handoff(
     rel.handoff_relations = list(body.handoff_relations)
     _validate_workflow_plan(rel)
     await upsert_team(storage, rel)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     return HandoffRelationResponse(handoff_relations=rel.handoff_relations)
 
 

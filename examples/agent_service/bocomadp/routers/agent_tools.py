@@ -490,6 +490,8 @@ async def enable_agent_tool(
 
     current.append(resolved)
     _set_enabled_tools(agent_id, current)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人启停工具留痕
     from bocomadp.market_audit import log_audit
 
@@ -545,6 +547,8 @@ async def disable_agent_tool(
 
     current.remove(resolved)
     _set_enabled_tools(agent_id, current)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人启停工具留痕
     from bocomadp.market_audit import log_audit
 
