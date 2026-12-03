@@ -8,9 +8,10 @@ custom_search 后端的薄包装（repository 写死 ``online-search``），
 
 请求体：REQ_HEAD(TRANS_PROCESS/TRAN_ID 空) + REQ_BODY.param{
 summaryQuestion, repository="online-search", param{channelId="0"}}；
-muwpUser 仅在 muwp-user 认证模式下附加。响应要求 TRAN_SUCCESS=="1"，
-归一化为 8 字段（title/url/content/score/source/createTime/repository/
-question），按 score 降序截断 max_results。
+认证头 guwp-token 从 agent_factory_tools._current_token 读取，与 /chat
+请求头 guwpToken 的捕获链路一致。响应要求 TRAN_SUCCESS=="1"，归一化为
+8 字段（title/url/content/score/source/createTime/repository/question），
+按 score 降序截断 max_results。
 
 本工具在主服务进程内执行（FunctionTool 直接调用），ContextVar 与
 Redis 存储（custom_params）均可读。
@@ -29,7 +30,6 @@ except ImportError:
     FunctionTool = ToolMiddlewareBase = None
 
 from ..config.online_search_config import get_online_search_config
-from ..deerflow.auth_context import attach_muwp_user, build_auth_headers
 from ._naming import tool_name
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ def _build_request_body(query: str) -> dict[str, Any]:
             },
         },
     }
-    return attach_muwp_user(body)
+    return body
 
 
 def _parse_response(payload: dict[str, Any], max_results: int) -> list[dict[str, Any]]:
@@ -103,7 +103,13 @@ async def search_online_backend(query: str) -> list[dict[str, Any]]:
         "Connection": "keep-alive",
         "User-Agent": "DeerFlow-CustomSearch/2.0",
     }
-    build_auth_headers(headers)
+    # 与 agent-factory / memory MCP 共享同一 token 来源：
+    # /chat 请求头 guwpToken → TokenCaptureMiddleware → _current_token。
+    from bocomadp.tools.agent_factory_tools import _current_token
+
+    token = (_current_token.get() or "").strip()
+    if token:
+        headers["guwp-token"] = token
 
     async with httpx.AsyncClient(timeout=config.timeout) as client:
         response = await client.post(

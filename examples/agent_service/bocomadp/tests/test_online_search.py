@@ -10,12 +10,15 @@ import httpx
 import pytest
 
 from bocomadp.config import base as _base
-from bocomadp.deerflow.auth_context import (
-    ResolvedAuth,
-    reset_resolved_auth,
-    set_resolved_auth,
-)
+from bocomadp.tools.agent_factory_tools import _current_token
 from bocomadp.tools.online_search import search_online_backend
+
+
+@pytest.fixture(autouse=True)
+def _clear_current_token():
+    token = _current_token.set("")
+    yield
+    _current_token.reset(token)
 
 
 @pytest.fixture(autouse=True)
@@ -82,11 +85,7 @@ def fake_client(monkeypatch):
 
 
 def test_request_body_and_repository(fake_client):
-    token = set_resolved_auth(ResolvedAuth(auth_mode="none"))
-    try:
-        asyncio.run(search_online_backend("测试问题"))
-    finally:
-        reset_resolved_auth(token)
+    asyncio.run(search_online_backend("测试问题"))
     body = fake_client.last_kwargs["json"]
     assert fake_client.last_kwargs["url"] == "http://gw/querySources.do"
     assert body["REQ_BODY"]["param"]["summaryQuestion"] == "测试问题"
@@ -94,24 +93,21 @@ def test_request_body_and_repository(fake_client):
     assert body["REQ_BODY"]["param"]["param"] == {"channelId": "0"}
 
 
-def test_auth_header_injected(fake_client):
-    token = set_resolved_auth(
-        ResolvedAuth(auth_mode="guwp-token", guwp_token="g-tok")
-    )
-    try:
-        asyncio.run(search_online_backend("q"))
-    finally:
-        reset_resolved_auth(token)
+def test_auth_header_from_current_token(fake_client):
+    _current_token.set("g-tok")
+    asyncio.run(search_online_backend("q"))
     headers = fake_client.last_kwargs["headers"]
     assert headers["guwp-token"] == "g-tok"
 
 
+def test_no_auth_header_when_token_empty(fake_client):
+    asyncio.run(search_online_backend("q"))
+    headers = fake_client.last_kwargs["headers"]
+    assert "guwp-token" not in headers
+
+
 def test_results_sorted_and_truncated(fake_client):
-    token = set_resolved_auth(ResolvedAuth(auth_mode="none"))
-    try:
-        results = asyncio.run(search_online_backend("q"))
-    finally:
-        reset_resolved_auth(token)
+    results = asyncio.run(search_online_backend("q"))
     assert len(results) == 2                      # max_results=2
     assert results[0]["title"] == "A"             # score 1.0 排前
     assert results[1]["title"] == "B"
@@ -127,11 +123,7 @@ def test_trans_success_not_1_logs_raw_payload_debug(monkeypatch, caplog):
             }
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _FailClient())
-    token = set_resolved_auth(ResolvedAuth(auth_mode="none"))
-    try:
-        with caplog.at_level(logging.DEBUG):
-            results = asyncio.run(search_online_backend("q"))
-    finally:
-        reset_resolved_auth(token)
+    with caplog.at_level(logging.DEBUG):
+        results = asyncio.run(search_online_backend("q"))
     assert results == []
     assert "TRAN_SUCCESS" in caplog.text          # debug 打印了原始 payload
