@@ -277,6 +277,8 @@ async def create_agent_credential(
     )
     row = await _fetch_one(body.agent_id)
     assert row is not None
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(engine, body.agent_id)
     return _row_to_item(row)
 
 
@@ -322,6 +324,8 @@ async def update_agent_credential(
     )
     updated = await _fetch_one(agent_id)
     assert updated is not None
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(engine, agent_id)
     return _row_to_item(updated)
 
 
@@ -340,6 +344,8 @@ async def delete_agent_credential(
             detail=f"Agent credential binding for {agent_id!r} not found.",
         )
 
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(await _get_engine(), agent_id)
     logger.info(
         "agent_credential: deleted agent=%s (user=%s)",
         agent_id,

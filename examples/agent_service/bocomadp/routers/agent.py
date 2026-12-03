@@ -1772,6 +1772,8 @@ async def set_team_config(
             if state.plan.leader_agent_id == agent_id:
                 await session_service.delete_team(owner_id, state.team_id)
                 await delete_state(storage, state.team_id)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     return await get_team_config(agent_id, user_id, access, storage)
 
 
@@ -1833,6 +1835,8 @@ async def set_collaboration_mode(
     rel.collaboration_mode = body.collaboration_mode
     _validate_workflow_plan(rel)
     await upsert_team(storage, rel)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     if body.collaboration_mode == "free_handoff":
         # Drop any running orchestration so the next run uses the legacy
         # free-handoff toolset.
@@ -1939,6 +1943,8 @@ async def remove_team_member(
     # to merely unlink under scheme B.
     await session_service.delete_agent(owner_id, member_id)
     await upsert_team(storage, rel)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     return await get_team_config(agent_id, user_id, access, storage)
 
 
@@ -2014,6 +2020,8 @@ async def set_handoff(
     rel.handoff_relations = list(body.handoff_relations)
     _validate_workflow_plan(rel)
     await upsert_team(storage, rel)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(storage, agent_id)
     return HandoffRelationResponse(handoff_relations=rel.handoff_relations)
 
 
