@@ -25,6 +25,7 @@ from agentscope.app.deps import (
 )
 from bocomadp import chat_concurrency_config, role_store
 from bocomadp.agent_delete_service import purge_agent_completely
+from bocomadp.agent_name_guard import ensure_agent_name_available
 from bocomadp.agent_operation_log_store import (
     OP_CONCURRENCY,
     OP_CREATE,
@@ -1003,6 +1004,7 @@ async def create_agent(
                 f"Member of team led by {leader.data.name}."
             )
 
+    await ensure_agent_name_available(storage, body.name)
     try:
         data = AgentData(
             name=body.name,
@@ -1113,8 +1115,8 @@ async def copy_agent(
     只打 warning，读侧会回源沙箱），不影响复制结果。
 
     权限：可读即可复制（:meth:`ResourceAccessService.resolve_agent`），
-    不可见 → 404。命名：``body.name`` 缺省为 ``"<源名> 副本"``，允许与
-    已有智能体重名。
+    不可见 → 404。命名：``body.name`` 缺省为 ``"<源名> 副本"``；不允许与
+    库里任何智能体重名，重名 → 409。
 
     Args:
         agent_id (`str`):
@@ -1148,6 +1150,7 @@ async def copy_agent(
     payload = {**src.data.model_dump(exclude={"id"}), "id": new_id}
     new_name = (body.name or "").strip()
     payload["name"] = new_name or f"{src.data.name} 副本"
+    await ensure_agent_name_available(storage, payload["name"])
 
     await storage.upsert_agent(
         user_id,
@@ -1325,6 +1328,13 @@ async def update_agent(
     # 否则会被 merge 进本体字段导致校验失败。
     creator_login = updates.pop("login_name", None)
     creator_name = updates.pop("user_name", None)
+
+    if "name" in updates and updates["name"] != existing.data.name:
+        await ensure_agent_name_available(
+            storage,
+            updates["name"],
+            exclude_agent_id=existing.id,
+        )
 
     updated_agent = await build_updated_agent(
         storage,

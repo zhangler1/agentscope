@@ -74,7 +74,7 @@ class CopyAgentRequest(BaseModel):
     name: str | None = Field(
         default=None,
         description=(
-            "新智能体名；缺省为 '<源名> 副本'。允许与已有智能体重名。"
+            "新智能体名；缺省为 '<源名> 副本'。不允许与库里任何智能体重名。"
         ),
     )
 

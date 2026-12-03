@@ -1083,9 +1083,9 @@ async def approve_market_review(
             storage,
             operation_type=OP_DELETE,
             operation_content=(
-                "审批通过后真删智能体"
+                "智能体已删除"
                 if purged
-                else "审批通过删除申请，但智能体未找到、未真删"
+                else "智能体未找到，删除失败"
             ),
             agent_id=agent_id,
             agent_name=agent_name_snap,

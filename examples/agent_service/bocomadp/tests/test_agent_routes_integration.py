@@ -90,13 +90,13 @@ def client(tmp_path):
         yield test_client
 
 
-def _create_leader(client) -> str:
+def _create_leader(client, name: str = "leader") -> str:
     resp = client.post(
         "/agent/",
-        json={"name": "leader"},
+        json={"name": name},
         headers=HEADERS,
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 201, resp.text
     return resp.json()["agent_id"]
 
 
@@ -141,7 +141,7 @@ class TestListWithParent:
         member_a = _create_member(client, leader_id, name="member-a")
         member_b = _create_member(client, leader_id, name="member-b")
         # 另一个团队（隔离验证：不混入名册）
-        other_leader = _create_leader(client)
+        other_leader = _create_leader(client, name="other-leader")
         other_member_id = _create_member(
             client, other_leader, name="other-member"
         )
@@ -183,7 +183,7 @@ class TestPagination:
 
     def _create_agents(self, client, n: int) -> list[str]:
         """建 n 个顶层可见的 agent（leader），返回 id 列表。"""
-        return [_create_leader(client) for _ in range(n)]
+        return [_create_leader(client, name=f"leader-{i}") for i in range(n)]
 
     def test_default_returns_all_without_pagination(self, client):
         ids = self._create_agents(client, 7)

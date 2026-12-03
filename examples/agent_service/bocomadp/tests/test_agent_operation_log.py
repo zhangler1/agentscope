@@ -221,7 +221,7 @@ def test_delete_request_and_approve_logs(client):
     assert (types.count("create"), types.count("publish")) == (1, 1)
     assert (types.count("review"), types.count("delete")) == (2, 2)
     assert "提交删除申请" in contents
-    assert "审批通过后真删智能体" in contents
+    assert "智能体已删除" in contents
     assert all(x["agent_name"] == "日志-上架删除" for x in rows)
 
 
