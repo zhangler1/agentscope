@@ -250,7 +250,7 @@ def test_raw_request_mounted_in_enterprise(monkeypatch):
     token_params = set_custom_params(
         {"usableTools": [
             tool_name("外数查", "raw_request_tool"),
-            tool_name("跨知识搜索", "cross_search"),
+            tool_name("混合搜索", "cross_search"),
         ]},
     )
     try:
@@ -258,7 +258,7 @@ def test_raw_request_mounted_in_enterprise(monkeypatch):
         names = [t.name for t in tools]
         # 工具名默认中文，BOCOMADP_TOOL_ASCII_NAMES=1 时切 ASCII。
         assert tool_name("外数查", "raw_request_tool") in names
-        assert tool_name("跨知识搜索", "cross_search") in names
+        assert tool_name("混合搜索", "cross_search") in names
         # 通用外数查与 cross_search 一样始终构建
         assert tool_name("通用外数查", "general_raw_request_tool") in names
     finally:

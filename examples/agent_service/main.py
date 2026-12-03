@@ -68,6 +68,9 @@ from bocomadp.logging.trace_context import get_current_trace_id
 from bocomadp.logging.trace_middleware import TraceMiddleware
 from bocomadp.middleware.concurrency_guard import ConcurrencyGuardMiddleware
 from bocomadp.middleware.active_skill import ActiveSkillMiddleware
+from bocomadp.middleware.deep_research_context import (
+    DeepResearchContextMiddleware,
+)
 from bocomadp.middleware.error_handler import ErrorHandlingMiddleware
 from bocomadp.middleware.summarization import SummarizationMiddleware
 from bocomadp.middleware.ellm_refresh import build_ellm_refresh_middleware
@@ -91,6 +94,7 @@ from bocomadp.routers.platform_health import platform_health_router
 from bocomadp.routers.skill_router import skill_router
 from bocomadp.routers.stats import stats_router
 from bocomadp.routers.workspace_files import workspace_files_router
+from bocomadp.routers.reports import reports_router
 from bocomadp.routers.oss_download import oss_download_router
 from bocomadp.routers.session_usage import session_usage_router
 from bocomadp.routers.agent_tools import agent_tools_router, catalog_router
@@ -379,6 +383,7 @@ async def build_agent_tools(
     _current_token.set(await _resolve_session_token(session_id))
 
     from bocomadp.deerflow.custom_params import get_custom_params
+    from bocomadp.knowledge_space_autoload import knowledge_space_auto_tools
     from bocomadp.routers.agent_tools import _tool_whitelists
     from bocomadp.tools.enterprise import (
         usable_enterprise_tool_names,
@@ -434,6 +439,10 @@ async def build_agent_tools(
     whitelist = _tool_whitelists.get(agent_id, [])
     usable_enterprise = usable_enterprise_tool_names(usable)
     enterprise_allowed = set(whitelist) | usable_enterprise
+    # 配置了知识库（自配空间 / 引用登记的空间）→ 自动放行检索工具，
+    # 免去"配了知识库还要去工具页再勾一次"的漏配。与白名单、请求级
+    # usableTools 取并集，三条来源互不覆盖。
+    enterprise_allowed |= await knowledge_space_auto_tools(user_id, agent_id)
     tools = [
         t for t in tools
         if getattr(t, "name", "") in project_tool_names
@@ -832,6 +841,10 @@ def build_asgi_middlewares(trace_enabled: bool) -> list[Middleware]:
         Middleware(ChatUploadInjectMiddleware),
         # 解析用户消息中的 /skill_name 前缀（存入 ContextVar，供提示词注入）
         Middleware(ActiveSkillMiddleware),
+        # 深度研究：解析请求体的 research_profile 与消息里的 @kn:<空间>#<用户>，
+        # 写入 ContextVar（供提示词注入与检索工具读取）；@kn 出现时把检索工具
+        # 写进本次请求的 usableTools，实现请求级自动放行。
+        Middleware(DeepResearchContextMiddleware),
         Middleware(TraceMiddleware, enabled=trace_enabled),
         Middleware(AccessLogMiddleware, skip_paths=("/healthz", "/readyz")),
         Middleware(ErrorHandlingMiddleware),
@@ -1305,6 +1318,8 @@ app.include_router(agent_cross_search_refs_router)
 app.include_router(user_info_router)
 # 工作区文件列表 / 下载（/workspace/files、/workspace/files/download）
 app.include_router(workspace_files_router)
+# 历史报告查询（跨会话列产物：/reports、/reports/{id}、/reports/{id}/download）
+app.include_router(reports_router)
 # OSS 打包下载（/workspace/file-download）
 app.include_router(oss_download_router)
 # 按 (X-User-ID, credential_id) 查询凭证 payload（+ ELLM 凭证部分更新）
