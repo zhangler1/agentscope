@@ -254,8 +254,27 @@ async def _migrate_review_type(engine: Any) -> None:
             )
 
 
+async def _backfill_market_entry_types(engine: Any) -> int:
+    """把存量已审批上架的市场行回填为 ``published``（幂等）。
+
+    新列默认 ``platform``，老库里审批通过的智能体需要按审批表结论反查：
+    ``review_type='publish' AND status='approved'`` 的 agent_id 在名单表里的
+    行改为 ``published``；其余（运营手动 INSERT）保持默认。
+    必须在两张表都建好后调用——main.py 先 ensure_market_tables 再本函数。
+    """
+    async with engine.begin() as conn:
+        result = await conn.exec_driver_sql(
+            "UPDATE agent_market SET entry_type = 'published' "
+            "WHERE agent_id IN ("
+            "SELECT agent_id FROM agent_market_review "
+            "WHERE review_type = 'publish' AND status = 'approved'"
+            ")",
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
+
 async def ensure_review_tables(storage: Any) -> None:
-    """启动时建表（幂等）+ 列级迁移 + 老库主键迁移 + 孤儿行清理。"""
+    """启动时建表（幂等）+ 列级迁移 + 老库主键迁移 + 孤儿行清理 + 来源回填。"""
     engine = getattr(storage, "_engine", None)
     if engine is None:
         logger.warning(
@@ -285,6 +304,12 @@ async def ensure_review_tables(storage: Any) -> None:
     pruned = await prune_orphan_reviews(storage)
     if pruned:
         logger.info("pruned %d orphan agent_market_review rows", pruned)
+    backfilled = await _backfill_market_entry_types(engine)
+    if backfilled:
+        logger.info(
+            "backfilled entry_type='published' on %d agent_market rows",
+            backfilled,
+        )
 
 
 async def get_review_record(

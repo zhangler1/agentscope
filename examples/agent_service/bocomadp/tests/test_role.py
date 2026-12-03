@@ -33,7 +33,13 @@ from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.storage import AgentData, AsyncSQLAlchemyStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 
-from bocomadp import market_review_store, market_store, role_store, team_store
+from bocomadp import (
+    agent_operation_log_store,
+    market_review_store,
+    market_store,
+    role_store,
+    team_store,
+)
 from bocomadp.routers.agent import agent_router
 from bocomadp.routers.market import market_router
 
@@ -87,6 +93,8 @@ def client(tmp_path, tmp_path_factory, monkeypatch):
             await team_store.ensure_team_tables(storage)
             await market_store.ensure_market_tables(storage)
             await market_review_store.ensure_review_tables(storage)
+            # 发布/删除/审批会追加操作日志，缺表会让写接口 500
+            await agent_operation_log_store.ensure_operation_log_tables(storage)
             role_store.bind_storage(storage)
             await role_store.ensure_tables()
             await role_store.assign_role("reviewer-1", role_store.REVIEWER_ROLE)
@@ -336,7 +344,7 @@ def test_reviewer_can_delete_others_agent(client, caplog):
             f"/agent/{alice_agent}", headers=HDR_REVIEWER,
         )
     assert resp.status_code == 204, resp.text
-    assert any("delete_agent_by_admin" in r.message for r in caplog.records)
+    assert any("action=delete_agent" in r.message for r in caplog.records)
 
     # 以 alice(真实 owner) 视角确认已删除（落到 alice 名下）
     assert _agent_by_id(client, HDR_ALICE, alice_agent) is None

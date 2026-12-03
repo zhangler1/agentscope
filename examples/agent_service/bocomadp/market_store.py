@@ -10,13 +10,16 @@
 - ``agent_id``    主键，即 ``agents.id``（1:1，删智能体级联删行）；
 - ``tag``         自由标签（≤64 字符），空串 = 未打标；打标/撕标仅限
   名单内智能体，撕标即把 ``tag`` 置空；
+- ``entry_type``  来源标识：``platform`` = 运营手动 INSERT 的平台精品，
+  ``published`` = 用户发布、审批通过后由代码插入；
 - ``created_at`` / ``updated_at`` 时间戳。
 
 名单来源（两类，代码一律不自动补档）：
 
-- 平台内置智能体：运营手动 INSERT（``agent_id`` 填 ``agents.id``）；
-- 个人智能体：owner 调 ``POST /agent/market/{id}/publish`` 插行，
-  ``/unpublish`` 删行（标签随行消失，重新发布重打）。
+- 平台内置智能体：运营手动 INSERT（``agent_id`` 填 ``agents.id``，
+  不写 ``entry_type`` 时走库默认值 ``platform``）；
+- 个人智能体：owner 调 ``POST /agent/market/{id}/publish``，审批通过后
+  由 ``approve`` 显式写 ``entry_type='published'`` 插行。
 
 历史口径（``user_id=default`` = 平台智能体、``published`` 判定市场
 范围）已废弃。生产部署时 ``agent_market`` 一律按新结构**新建**，不
@@ -51,6 +54,11 @@ class AgentMarketRow(_MarketBase):
 
     agent_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     tag: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # 来源：platform = 运营手动 INSERT；published = 发布审批通过后插行。
+    # server_default 保证运营裸 SQL 不写此列时自动落 platform。
+    entry_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="platform", server_default="platform",
+    )
     # 发布弹窗档案：publish 时随申请填写，approve 上架时从审批行复制
     # 过来，市场列表/精选直接展示。业务条线不单独设列——
     # 就是本表的 tag（打标/撕标接口直接复用）。列名统一 system_name
@@ -75,6 +83,7 @@ class AgentMarketEntry(BaseModel):
 
     agent_id: str
     tag: str = ""
+    entry_type: str = "platform"
     department: str = ""
     system_name: str = ""
     description: str = ""
@@ -101,6 +110,7 @@ def _session_factory(storage: Any) -> Any:
 #: 故启动时逐列检查、缺列补 ``ALTER TABLE ADD COLUMN``。
 _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
     "agent_market": {
+        "entry_type": "VARCHAR(16) NOT NULL DEFAULT 'platform'",
         "department": "VARCHAR(64) NOT NULL DEFAULT ''",
         "system_name": "VARCHAR(64) NOT NULL DEFAULT ''",
         "description": "VARCHAR(500) NOT NULL DEFAULT ''",
@@ -164,6 +174,7 @@ async def insert_market_entry(
     agent_id: str,
     tag: str = "",
     meta: dict[str, str] | None = None,
+    entry_type: str = "platform",
 ) -> bool:
     """把一个智能体放进市场名单（publish 专用）。
 
@@ -173,6 +184,8 @@ async def insert_market_entry(
     ``meta`` 是发布档案（approve 上架时从审批行复制过来）：
     ``{"department", "system_name", "description"}``，缺键兜底空串；
     业务条线不进 meta——走 ``tag`` 参数（业务条线即 tag）。
+    ``entry_type`` 默认 ``platform``（运营手动 INSERT 口径）；发布审批
+    通过时调用方显式传 ``published``。
     """
     factory = _session_factory(storage)
     if factory is None:
@@ -186,6 +199,7 @@ async def insert_market_entry(
             AgentMarketRow(
                 agent_id=agent_id,
                 tag=tag,
+                entry_type=entry_type,
                 department=meta.get("department", ""),
                 system_name=meta.get("system_name", ""),
                 description=meta.get("description", ""),
@@ -231,6 +245,7 @@ async def get_market_entry(
         return AgentMarketEntry(
             agent_id=row.agent_id,
             tag=row.tag,
+            entry_type=row.entry_type,
             department=row.department,
             system_name=row.system_name,
             description=row.description,
@@ -252,6 +267,7 @@ async def list_market_entries(storage: Any) -> list[AgentMarketEntry]:
             AgentMarketEntry(
                 agent_id=r.agent_id,
                 tag=r.tag,
+                entry_type=r.entry_type,
                 department=r.department,
                 system_name=r.system_name,
                 description=r.description,
