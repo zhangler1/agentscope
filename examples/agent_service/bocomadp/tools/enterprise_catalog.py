@@ -22,7 +22,7 @@ from .online_search import online_search_tool
 from .personal_knowledge_request import personal_knowledge_request_tool
 from .personal_search import personal_search_tool
 from .physical_contact_search import physical_contact_search_tool
-from .raw_request import general_raw_request_tool, raw_request_tool
+from .raw_request import raw_request_tool
 from .read_tool_result import read_tool_result_tool
 from .vector_search import vector_search_tool
 
@@ -37,7 +37,6 @@ _ENTERPRISE_TOOLS: tuple = (
     exchange_rate_tool,
     interest_rate_tool,
     cross_search_tool,
-    general_raw_request_tool,
     online_search_tool,
     vector_search_tool,
     personal_search_tool,
@@ -66,7 +65,7 @@ def enterprise_tools_meta() -> list[dict[str, str]]:
 
 
 def enterprise_tool_names() -> list[str]:
-    """企业工具中纳入可配置集合的名字（已排除联网搜索）。"""
+    """企业工具中纳入可配置集合的名字（已应用排除名单）。"""
     return [m["name"] for m in enterprise_tools_meta()]
 
 

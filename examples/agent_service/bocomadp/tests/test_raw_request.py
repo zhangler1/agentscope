@@ -10,7 +10,7 @@
 - 无效 intent / 无效报文 / 超时 / HTTP 错误 / 无效响应 JSON → 友好错误
 - 挂载在 enterprise.py 中，名称按 BOCOMADP_TOOL_ASCII_NAMES 在
   中文（外数查）/ ASCII（raw_request_tool）间切换
-- 通用外数查与原外数查共享实现与配置，但作为可配置通用工具开放
+- 通用外数查与原外数查共享实现与配置，但当前隐藏，不进入工具目录/挂载
 """
 from __future__ import annotations
 
@@ -259,8 +259,8 @@ def test_raw_request_mounted_in_enterprise(monkeypatch):
         # 工具名默认中文，BOCOMADP_TOOL_ASCII_NAMES=1 时切 ASCII。
         assert tool_name("外数查", "raw_request_tool") in names
         assert tool_name("混合搜索", "cross_search") in names
-        # 通用外数查与 cross_search 一样始终构建
-        assert tool_name("通用外数查", "general_raw_request_tool") in names
+        # 通用外数查已隐藏，不应被挂载
+        assert tool_name("通用外数查", "general_raw_request_tool") not in names
     finally:
         reset_custom_params(token_params)
 

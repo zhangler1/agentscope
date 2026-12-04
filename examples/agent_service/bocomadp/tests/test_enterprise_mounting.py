@@ -23,7 +23,7 @@ _PERSONAL = tool_name("个人知识库搜索", "personal_search")
 _PK_REQUEST = tool_name("个人知识库全文检索", "personal_knowledge_request")
 _READ = tool_name("读取工具结果", "read_tool_result")
 #: 通用企业工具（始终构建，不受 usableTools 收缩）
-_UNIVERSAL = {_CROSS, _GENERAL_RAW, _ONLINE, _READ}
+_UNIVERSAL = {_CROSS, _ONLINE, _READ}
 
 
 def _mount(params: dict | None) -> set[str]:
@@ -44,7 +44,6 @@ _ALL_ENTERPRISE_NAMES: list[str] = [
     "query_internal_doc",
     "submit_it_ticket",
     tool_name("外数查", "raw_request_tool"),
-    tool_name("通用外数查", "general_raw_request_tool"),
     "read_tool_result",
     tool_name("汇率查询", "exchange_rate"),
     tool_name("利率查询", "interest_rate"),
@@ -66,7 +65,7 @@ def _mount_usable(params: dict | None) -> set[str]:
 def test_default_mounts_cross_and_vector():
     names = _mount_usable({})
     assert _CROSS in names          # 始终挂载
-    assert _GENERAL_RAW in names    # 与 cross_search 一致，始终构建
+    assert _GENERAL_RAW not in names  # 通用外数查已隐藏
     assert _ONLINE in names         # 与 cross_search 一致，始终构建
     assert _VECTOR in names         # 默认挂载
     assert _PERSONAL not in names   # 默认不挂
@@ -106,28 +105,26 @@ def test_online_search_is_configurable_like_cross_search():
     assert not _is_agent_specific_tool(_ONLINE)
 
 
-def test_general_raw_request_is_configurable_like_cross_search():
-    # 通用外数查进入可配置目录，且不再属于 agent-specific；
-    # 原“外数查”仍保持智能体专用，二者挂载方式不同。
+def test_general_raw_request_is_hidden():
+    # 通用外数查保留实现但不暴露：不在可配置目录、不能被添加接口解析、
+    # 不随 usableTools 全量名单挂载；原“外数查”仍保持智能体专用。
     from bocomadp.routers.agent_tools import (
         _is_agent_specific_tool,
         _resolve_configurable_name,
     )
-    from bocomadp.tools.enterprise import _AGENT_SPECIFIC_CANONICAL
     from bocomadp.tools.enterprise_catalog import enterprise_tool_names
 
     names = enterprise_tool_names()
-    assert _GENERAL_RAW in names
-    assert "general_raw_request_tool" not in _AGENT_SPECIFIC_CANONICAL
+    assert _GENERAL_RAW not in names
+    assert "通用外数查" not in names
+    assert "general_raw_request_tool" not in names
 
     configurable = set(names)
-    assert _resolve_configurable_name("通用外数查", configurable) == _GENERAL_RAW
-    assert (
-        _resolve_configurable_name("general_raw_request_tool", configurable)
-        == _GENERAL_RAW
-    )
+    assert _resolve_configurable_name("通用外数查", configurable) is None
+    assert _resolve_configurable_name("general_raw_request_tool", configurable) is None
     assert not _is_agent_specific_tool(_GENERAL_RAW)
     assert _is_agent_specific_tool(tool_name("外数查", "raw_request_tool"))
+    assert _GENERAL_RAW not in _mount_usable({})
 
 
 def test_personal_switch_true_without_space_params_not_mounted():

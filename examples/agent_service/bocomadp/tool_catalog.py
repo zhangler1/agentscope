@@ -142,8 +142,13 @@ FRAMEWORK_TOOLS_META: tuple[dict[str, str], ...] = (
 # 5. 企业工具的排除名单（实例解析见 enterprise_catalog）
 # ---------------------------------------------------------------------------
 #: 企业工具中**不纳入**可配置集合的名字（覆盖中英文两种形态）。
-#: 当前联网搜索已开放为可配置企业工具，暂无排除项。
-ENTERPRISE_EXCLUDED_NAMES: frozenset[str] = frozenset()
+#: 通用外数查暂不开放：保留实现但不进入工具目录、白名单与运行时挂载。
+ENTERPRISE_EXCLUDED_NAMES: frozenset[str] = frozenset(
+    {
+        "通用外数查",
+        "general_raw_request_tool",
+    },
+)
 
 
 __all__ = [

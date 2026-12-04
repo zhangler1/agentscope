@@ -35,7 +35,7 @@ from .personal_knowledge_request import (
 from .personal_knowledge_request import personal_knowledge_request_tool
 from .personal_search import personal_search_tool
 from .physical_contact_search import physical_contact_search_tool
-from .raw_request import general_raw_request_tool, raw_request_tool
+from .raw_request import raw_request_tool
 from .read_tool_result import read_tool_result_tool
 from .vector_search import vector_search_tool
 
@@ -50,7 +50,6 @@ _ENTERPRISE_NAME_PAIRS: tuple[tuple[str, str], ...] = (
     ("通讯录查询", "contact_search"),
     ("物理系统负责人查询", "physical_contact_search"),
     ("外数查", "raw_request_tool"),
-    ("通用外数查", "general_raw_request_tool"),
     ("读取工具结果", "read_tool_result"),
     ("汇率查询", "exchange_rate"),
     ("利率查询", "interest_rate"),
@@ -186,15 +185,13 @@ async def build_enterprise_tools(
     加了也不可用。
 
     **通用工具**（所有智能体可通过添加接口启用）：
-    cross_search / general_raw_request / online_search / read_tool_result。
+    cross_search / online_search / read_tool_result。
     不受 ``usableTools`` 控制，由 per-agent 白名单管控启用/禁用。
 
     检索开关（对齐 deer-flow custom_params，显式才生效）：
 
     - ``cross_search`` 始终构建（2026-08-20 起不再受 vector_search_switch
       控制），由白名单决定是否可用。
-    - ``general_raw_request``（通用外数查）始终构建，与原 ``raw_request``
-      共享实现与配置，由白名单决定是否可用。
     - ``vector_search_switch`` 显式 ``False`` → 不构建行内搜索工具
       （vector_search）；未传 / ``True`` 保持默认构建。
     - ``online_search`` 与 ``cross_search`` 一致始终构建，由 per-agent
@@ -220,7 +217,6 @@ async def build_enterprise_tools(
     _cross_search_user_id.set(user_id)
     _cross_search_agent_id.set(agent_id)
     universal_tools.append(cross_search_tool)
-    universal_tools.append(general_raw_request_tool)
     universal_tools.append(online_search_tool)
     universal_tools.append(read_tool_result_tool)
 
