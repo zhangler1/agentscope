@@ -215,6 +215,8 @@ async def put_agent_config(
     agent_name = data.pop("agentName", None) or agent_id
 
     cfg = await apply_memory_config_payload(agent_id, data, agent_name)
+    from bocomadp.agent_touch import touch_agent
+    await touch_agent(memory_store._storage, agent_id)
     return cfg.model_dump()
 
 

@@ -425,3 +425,73 @@ def test_other_user_cannot_read_report():
     )
     assert client.get(f"/reports/{report_id}").status_code == 404
     assert client.get(f"/reports/{report_id}/download").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# SQL 存储的轻量会话查询（规避 MySQL 1038 sort buffer 溢出）
+# ---------------------------------------------------------------------------
+def test_collect_sessions_lean_sql_path(tmp_path):
+    """SQL 存储走轻量列查询：只取 (agent_id, id, updated_at)，按时间倒序。"""
+    pytest.importorskip("aiosqlite")
+    import asyncio
+
+    from agentscope.app.storage import AsyncSQLAlchemyStorage
+    from agentscope.app.storage._sql._tables import SessionRow
+
+    from bocomadp.routers.reports import _collect_sessions, _lean_session_rows
+
+    async def _run():
+        storage = AsyncSQLAlchemyStorage(
+            f"sqlite+aiosqlite:///{tmp_path / 'reports.db'}",
+            create_tables=True,
+        )
+        async with storage:
+            async with storage._session() as sess:
+                sess.add(
+                    SessionRow(
+                        id="s-old",
+                        user_id="u1",
+                        agent_id="a1",
+                        source="user",
+                        payload={},
+                        created_at=datetime(2026, 1, 1, 10, 0, 0),
+                        updated_at=datetime(2026, 1, 1, 12, 0, 0),
+                    ),
+                )
+                sess.add(
+                    SessionRow(
+                        id="s-new",
+                        user_id="u1",
+                        agent_id="a1",
+                        source="user",
+                        payload={},
+                        created_at=datetime(2026, 1, 2, 10, 0, 0),
+                        updated_at=datetime(2026, 1, 2, 12, 0, 0),
+                    ),
+                )
+                # 别的用户的会话不应出现在 u1 的列表里
+                sess.add(
+                    SessionRow(
+                        id="s-alien",
+                        user_id="u2",
+                        agent_id="a1",
+                        source="user",
+                        payload={},
+                        created_at=datetime(2026, 1, 3, 10, 0, 0),
+                        updated_at=datetime(2026, 1, 3, 12, 0, 0),
+                    ),
+                )
+                await sess.commit()
+
+            stamps = await _lean_session_rows("u1", None, storage)
+            assert stamps is not None
+            assert {sid for _, sid, _ in stamps} == {"s-old", "s-new"}
+            assert all(agent_id == "a1" for agent_id, _, _ in stamps)
+
+            sessions, _ = await _collect_sessions("u1", None, storage)
+            assert [sid for _, _, sid in sessions] == ["s-new", "s-old"]
+
+            filtered, _ = await _collect_sessions("u1", "a1", storage)
+            assert len(filtered) == 2
+
+    asyncio.run(_run())
