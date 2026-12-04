@@ -244,24 +244,43 @@ async def _collect_sessions(
         ``(agent_id, agent_name, session_id)``，按会话更新时间倒序。
     """
     agent_names: dict[str, str] = {}
-    sessions: list[tuple[str, str, str, Any]] = []
+    agent_ids: list[str] = []
     for record in await storage.list_agents(user_id):
         current_agent_id = getattr(record, "id", "") or ""
         if not current_agent_id:
             continue
         data = getattr(record, "data", None)
         agent_names[current_agent_id] = getattr(data, "name", "") or ""
-        if agent_id and current_agent_id != agent_id:
-            continue
-        for session in await storage.list_sessions(user_id, current_agent_id):
+        agent_ids.append(current_agent_id)
+
+    sessions: list[tuple[str, str, str, Any]] = []
+    stamps = await _lean_session_rows(user_id, agent_id, storage)
+    if stamps is not None:
+        for row_agent_id, row_session_id, row_updated_at in stamps:
             sessions.append(
                 (
-                    current_agent_id,
-                    agent_names[current_agent_id],
-                    getattr(session, "id", "") or "",
-                    getattr(session, "updated_at", None),
+                    row_agent_id,
+                    agent_names.get(row_agent_id, ""),
+                    row_session_id,
+                    row_updated_at,
                 ),
             )
+    else:
+        for current_agent_id in agent_ids:
+            if agent_id and current_agent_id != agent_id:
+                continue
+            for session in await storage.list_sessions(
+                user_id,
+                current_agent_id,
+            ):
+                sessions.append(
+                    (
+                        current_agent_id,
+                        agent_names[current_agent_id],
+                        getattr(session, "id", "") or "",
+                        getattr(session, "updated_at", None),
+                    ),
+                )
     sessions.sort(
         key=lambda item: (
             item[3].timestamp() if hasattr(item[3], "timestamp") else 0.0
@@ -269,6 +288,49 @@ async def _collect_sessions(
         reverse=True,
     )
     return [(a, n, s) for a, n, s, _ in sessions], agent_names
+
+
+async def _lean_session_rows(
+    user_id: str,
+    agent_id: str | None,
+    storage: StorageBase,
+) -> list[tuple[str, str, Any]] | None:
+    """轻量查询会话 ``(agent_id, session_id, updated_at)``，不取 payload。
+
+    框架 ``list_sessions`` 按 ``SELECT 整行 ... ORDER BY`` 查询，会把
+    ``sessions.payload``（整段会话内容的大 JSON 列）拖进数据库排序，
+    MySQL sort buffer 装不下即报 1038（Out of sort memory）；报告扫描
+    只需要会话编号与时间，因此按列直查且不在数据库侧排序，顺序由调用
+    方用 Python 完成。非 SQL 主存储或查询失败返回 ``None``，由调用方
+    回退 ``storage.list_sessions``。
+    """
+    try:
+        from sqlalchemy import select
+
+        from agentscope.app.storage._sql._tables import SessionRow
+    except ImportError:
+        return None
+
+    session_factory = getattr(storage, "_session", None)
+    if session_factory is None:
+        return None
+    try:
+        async with session_factory() as sess:
+            stmt = select(
+                SessionRow.agent_id,
+                SessionRow.id,
+                SessionRow.updated_at,
+            ).where(SessionRow.user_id == user_id)
+            if agent_id:
+                stmt = stmt.where(SessionRow.agent_id == agent_id)
+            rows = (await sess.execute(stmt)).all()
+    except Exception:  # noqa: BLE001 —— 轻量查询失败不阻断列表兜底
+        logger.debug(
+            "reports: lean session query failed; fallback to list_sessions",
+            exc_info=True,
+        )
+        return None
+    return [(row[0], row[1], row[2]) for row in rows]
 
 
 # ---------------------------------------------------------------------------
