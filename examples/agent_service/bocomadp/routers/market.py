@@ -859,9 +859,11 @@ async def list_market_reviews(
     page_size: int = Query(
         default=10,
         ge=1,
-        le=100,
         alias="pageSize",
-        description="Page size (items per page), 1-100.",
+        description=(
+            "Page size (items per page), >=1; no upper bound. 传大于 "
+            "`total` 的值即可一次取回全部审批记录。"
+        ),
     ),
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
