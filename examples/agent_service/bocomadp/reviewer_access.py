@@ -11,9 +11,55 @@ owner 身份操作——与智能体改 / 删改动同构。
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional, Tuple
 
 from sqlalchemy import text
+
+logger = logging.getLogger("bocomadp.reviewer_access")
+
+
+async def resolve_agent_owner_id(
+    storage: Any,
+    agent_id: str,
+) -> Optional[str]:
+    """按 ``agent_id`` 反查智能体的真实归属人（只读，不看调用人身份）。
+
+    供**只读**查询接口使用（工具清单 / 跨知识搜索配置 / 引用登记）：
+    深度研究场景下智能体由管理员配置、所有人共用同一个 ``agent_id``，
+    只读接口必须能查到归属人名下的配置，否则共用用户一律 404。
+
+    - 智能体不存在、无 SQL 引擎、查询失败 → ``None``（调用方按 404 处理）；
+    - 专家团 worker（``source='team'``）→ ``None``（专家团本期不放开）。
+    """
+    if not agent_id:
+        return None
+    engine = getattr(storage, "_engine", None)
+    if engine is None:
+        return None
+    try:
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT user_id, source FROM agents WHERE id = :aid",
+                    ),
+                    {"aid": agent_id},
+                )
+            ).first()
+    except Exception:  # noqa: BLE001 —— 只读查询失败按"查不到"处理
+        logger.warning(
+            "reviewer_access: agent owner lookup failed for %s",
+            agent_id,
+            exc_info=True,
+        )
+        return None
+    if row is None:
+        return None
+    owner_id, source = row[0], row[1]
+    if source == "team":
+        return None
+    return owner_id
 
 
 async def reviewer_resolve_owner_id(

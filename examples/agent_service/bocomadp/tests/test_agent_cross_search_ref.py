@@ -41,6 +41,22 @@ async def _mock_resolve_none(*a, **k):
     return None
 
 
+async def _mock_owner_ok(storage, agent_id):
+    """只读接口的归属人反查替身（返回真实归属人）。"""
+    return "owner_u"
+
+
+async def _mock_owner_none(storage, agent_id):
+    return None
+
+
+def _fake_request():
+    """最小 Request 替身：写接口要读 app.state.storage（touch_agent）。"""
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(storage=None)),
+    )
+
+
 # ── 存储层内存替身（模拟 agent_cross_search_refs 表）─────────────────
 
 
@@ -503,9 +519,9 @@ def test_router_list(_fake_db, monkeypatch):
             )
         ]
 
-    monkeypatch.setattr(refs_module, "reviewer_resolve_agent", _mock_resolve_ok)
+    monkeypatch.setattr(refs_module, "resolve_agent_owner_id", _mock_owner_ok)
     monkeypatch.setattr(refs_module, "cross_search_ref_list", _list)
-    req = SimpleNamespace()
+    req = _fake_request()
     out = _run(refs_module.list_cross_search_refs("a1", request=req, user_id="u1"))
     assert len(out) == 1
     assert out[0]["owner_user_code"] == "A"
@@ -538,7 +554,7 @@ def test_router_put_sync(_fake_db, monkeypatch):
     monkeypatch.setattr(refs_module, "cross_search_ref_sync", _sync)
     monkeypatch.setattr(refs_module, "cross_search_ref_list", _list)
     monkeypatch.setattr(refs_module, "fetch_space_names", _names)
-    req = SimpleNamespace()
+    req = _fake_request()
 
     # 单条（数组长度 1）：网关命中 → 落库名字随行
     out = _run(
@@ -594,7 +610,7 @@ def test_router_put_falls_back_to_space_code(monkeypatch):
     monkeypatch.setattr(refs_module, "cross_search_ref_sync", _sync)
     monkeypatch.setattr(refs_module, "cross_search_ref_list", _list)
     monkeypatch.setattr(refs_module, "fetch_space_names", _names)
-    req = SimpleNamespace()
+    req = _fake_request()
     out = _run(
         refs_module.set_cross_search_refs(
             "a1",
@@ -625,16 +641,16 @@ def test_router_list_falls_back_to_space_code(_fake_db, monkeypatch):
             )
         ]
 
-    monkeypatch.setattr(refs_module, "reviewer_resolve_agent", _mock_resolve_ok)
+    monkeypatch.setattr(refs_module, "resolve_agent_owner_id", _mock_owner_ok)
     monkeypatch.setattr(refs_module, "cross_search_ref_list", _list)
-    req = SimpleNamespace()
+    req = _fake_request()
     out = _run(refs_module.list_cross_search_refs("a1", request=req, user_id="u1"))
     assert out[0]["space_name"] == "SA"
 
 
 def test_router_404_when_agent_missing(monkeypatch):
-    monkeypatch.setattr(refs_module, "reviewer_resolve_agent", _mock_resolve_none)
-    req = SimpleNamespace()
+    monkeypatch.setattr(refs_module, "resolve_agent_owner_id", _mock_owner_none)
+    req = _fake_request()
     with pytest.raises(HTTPException) as exc:
         _run(refs_module.list_cross_search_refs("a1", request=req, user_id="u1"))
     assert exc.value.status_code == 404

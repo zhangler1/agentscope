@@ -27,7 +27,10 @@ from bocomadp.agent_cross_search_config import (
     cross_search_config_upsert,
 )
 from bocomadp.market_audit import log_audit
-from bocomadp.reviewer_access import reviewer_resolve_agent
+from bocomadp.reviewer_access import (
+    resolve_agent_owner_id,
+    reviewer_resolve_agent,
+)
 
 logger = logging.getLogger("bocomadp.agent_cross_search_config")
 
@@ -57,10 +60,11 @@ async def get_agent_cross_search_config(
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ) -> dict:
-    resolved = await reviewer_resolve_agent(request, user_id, agent_id)
-    if resolved is None:
+    # 只读：按 agent_id 查归属人，共用智能体的用户也能读；写接口仍锁 owner。
+    storage = getattr(request.app.state, "storage", None)
+    owner_id = await resolve_agent_owner_id(storage, agent_id)
+    if owner_id is None:
         raise HTTPException(status_code=404, detail="Agent not found")
-    owner_id, _ = resolved
 
     config = await cross_search_config_get(owner_id, agent_id)
     if config is None:
@@ -90,6 +94,18 @@ async def set_agent_cross_search_config(
     if resolved is None:
         raise HTTPException(status_code=404, detail="Agent not found")
     owner_id, _ = resolved
+
+    # 代管时 user_code 必须是归属人，否则网关按此码找不到归属人名下的空间。
+    if owner_id != user_id and body.user_code != owner_id:
+        logger.info(
+            "agent_cross_search_config: admin %s manages %s, "
+            "user_code %s -> %s (owner)",
+            user_id,
+            agent_id,
+            body.user_code,
+            owner_id,
+        )
+        body = body.model_copy(update={"user_code": owner_id})
 
     await cross_search_config_upsert(owner_id, agent_id, body)
     from bocomadp.agent_touch import touch_agent
