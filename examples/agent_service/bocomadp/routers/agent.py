@@ -806,9 +806,11 @@ async def list_owned_agents(
     page_size: int = Query(
         default=20,
         ge=1,
-        le=100,
         alias="pageSize",
-        description="Page size (items per page), 1-100.",
+        description=(
+            "Page size (items per page), >=1; no upper bound. 传大于 "
+            "`total` 的值即可一次取回全量，用 `total` 核对是否取全。"
+        ),
     ),
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
@@ -835,7 +837,7 @@ async def list_owned_agents(
 
     Args:
         page_num (`int`): 页码，1-based。
-        page_size (`int`): 每页条数，1-100。
+        page_size (`int`): 每页条数，>=1 无上限；传大于 `total` 的值一次取回全量。
         user_id (`str`): 注入的登录用户 ID（X-User-ID 头）。
         storage (`StorageBase`): 注入的存储后端。
 

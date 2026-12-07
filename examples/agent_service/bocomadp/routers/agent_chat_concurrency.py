@@ -178,7 +178,11 @@ async def set_chat_concurrency(
 async def get_chat_concurrency(
     agent_name: str | None = Query(default=None),
     pageNum: int = Query(default=1, ge=1),
-    pageSize: int = Query(default=10, ge=1, le=100),
+    pageSize: int = Query(
+        default=10,
+        ge=1,
+        description="每页条数，>=1 不设上限；传大于 total 的值一次取回全量。",
+    ),
     user_id: str = Depends(get_current_user_id),
 ) -> dict:
     await _require_admin(user_id)

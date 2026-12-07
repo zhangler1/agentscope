@@ -310,6 +310,21 @@ def test_list_pagination_and_order(env):
     assert body["items"] == []
 
 
+def test_list_page_size_has_no_upper_bound(env):
+    """并发列表 pageSize 传 101（原上限）应 200，不再 422。"""
+    client, *_ = env
+    resp = client.get(
+        "/agents/chat-concurrency",
+        params={"pageNum": 1, "pageSize": 101},
+        headers=HDR,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["page_size"] == 101
+    assert client.get(
+        "/agents/chat-concurrency", params={"pageSize": 0}, headers=HDR,
+    ).status_code == 422
+
+
 def test_list_empty_when_nothing_configured(env):
     client, *_ = env
     resp = client.get("/agents/chat-concurrency", headers=HDR)

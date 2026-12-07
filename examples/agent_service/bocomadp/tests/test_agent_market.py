@@ -1302,6 +1302,39 @@ def test_owned_name_filter(client):
     assert resp.json()["total"] == 2  # 全空白不过滤
 
 
+def test_reviews_page_size_has_no_upper_bound(client):
+    """审核列表 pageSize 传 101（原上限）应 200，不再 422。"""
+    aid = _create(client, HDR_ALICE, name="reviews-nobound")
+    assert client.post(
+        f"/agent/market/{aid}/publish", json=_PUB_BODY, headers=HDR_ALICE,
+    ).status_code == 200
+    resp = client.get(
+        "/agent/market/reviews", params={"pageSize": 101}, headers=HDR_REVIEWER,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["total"] == len(resp.json()["reviews"])
+    assert client.get(
+        "/agent/market/reviews",
+        params={"pageSize": 0}, headers=HDR_REVIEWER,
+    ).status_code == 422
+
+
+def test_owned_page_size_has_no_upper_bound(client):
+    """/owned pageSize 无上限：传 10000（远超旧上限 100）一次取回全量。"""
+    for i in range(3):
+        aid = _create(client, HDR_USER, name=f"owned-nobound-{i}")
+        _publish_and_decide(client, aid, HDR_USER, "approve")
+
+    resp = client.get(
+        "/agent/owned", params={"pageSize": 10000}, headers=HDR_USER,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    names = [a["name"] for a in body["agents"]]
+    assert all(f"owned-nobound-{i}" in names for i in range(3))
+    assert body["total"] == len(body["agents"])  # 一页取全，无截断
+
+
 def test_owned_reviewer_sees_all_published(client):
     """管理员 /owned 跨用户全量（已上架）；普通用户仍只看自己的。"""
     mine = _create(client, HDR_USER, name="reviewer-scope-mine")

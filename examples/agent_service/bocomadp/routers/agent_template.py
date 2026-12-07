@@ -449,9 +449,8 @@ async def list_template_agents(
     page_size: int = Query(
         default=10,
         ge=1,
-        le=100,
         alias="pageSize",
-        description="每页条数，1-100。",
+        description="每页条数，>=1 不设上限；传大于 total 的值一次取回全量。",
     ),
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
