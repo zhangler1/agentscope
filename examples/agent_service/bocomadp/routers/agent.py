@@ -23,6 +23,7 @@ from agentscope.app.deps import (
     get_session_service,
     get_storage,
 )
+from agentscope.app.storage import AgentData, AgentRecord
 from bocomadp import chat_concurrency_config, role_store
 from bocomadp.agent_delete_service import purge_agent_completely
 from bocomadp.agent_name_guard import ensure_agent_name_available
@@ -812,7 +813,12 @@ async def list_owned_agents(
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
 ) -> ListOwnedAgentsResponse:
-    """返回**本人名下已发布上架**的智能体清单（个人精品页，严格用户隔离）。
+    """返回已发布上架的智能体清单（个人精品页）。
+
+    普通用户：**严格用户隔离**，只回本人名下 `source='user'` 的记录；
+    管理员（reviewer 角色）：跨用户全量，回所有用户已上架的智能体——
+    与 ``GET /agent/`` 管理员视图同口径，自建成员隐藏、团长标记由全局
+    团队关系给出。两者都只回市场名单 `entry_type='published'` 的行。
 
     与 ``GET /agent/``（可见性视图）的差异：
 
@@ -836,8 +842,29 @@ async def list_owned_agents(
     Returns:
         `ListOwnedAgentsResponse`: 按 ``updated_at`` 倒序的归属清单。
     """
-    records = await storage.list_agents(user_id)
-    teams = await list_teams(storage, user_id)
+    # 管理员（reviewer）跨用户全量，普通用户仅本人——两者都按后续
+    # entry_type='published' 收窄到已上架，区别只在归属范围。
+    is_reviewer = await role_store.has_role(user_id, role_store.REVIEWER_ROLE)
+    if is_reviewer:
+        views = await _list_all_agent_views(storage, user_id)
+        records = [
+            AgentRecord(
+                id=v.id,
+                user_id=v.user_id,
+                source=v.source,
+                data=AgentData.model_validate(v.data),
+                created_at=v.created_at,
+                updated_at=v.updated_at,
+            )
+            for v in views
+        ]
+        member_ids, leader_ids = await _global_team_members_and_leaders(storage)
+        teams = []  # is_team 走全局 leader_ids；team 标记不再按本人团算
+    else:
+        records = await storage.list_agents(user_id)
+        teams = await list_teams(storage, user_id)
+        member_ids = {m for t in teams for m in t.member_ids}  # noqa: C416
+        leader_ids = {t.leader_agent_id for t in teams}
     from bocomadp.market_store import list_market_entries
 
     market_entries = [
@@ -845,13 +872,8 @@ async def list_owned_agents(
         if e.entry_type == "published"
     ]
     published_ids = {e.agent_id for e in market_entries}
-    # updated_at 倒序（与 GET /agent/ 的展示习惯一致）；团队标记一次
-    # list_teams 全量算好，避免每条记录各查一遍关系表。
-    # 自建成员独属其团，不在归属清单里与团长/独立智能体并列——
-    # 前端要成员明细走 GET /agent/?parent_agent_id={团长id}。
-    member_ids: set[str] = {
-        m for t in teams for m in t.member_ids  # noqa: C416
-    }
+    # member_ids / leader_ids 已按角色分路算好：普通用户看本人团队关系、
+    # 管理员看全局关系；自建成员一律不进列表（独属其团）。
     # 名称模糊：与 GET /agent/ 的 name 参数同口径（大小写不敏感子串），
     # 与上架过滤叠加、在分页之前完成，total 按过滤后计数。
     keyword = name.strip().casefold() if name and name.strip() else None
@@ -871,7 +893,7 @@ async def list_owned_agents(
                 name=record.data.name,
                 description=record.data.description,
                 system_prompt=record.data.system_prompt,
-                is_team=any(t.leader_agent_id == record.id for t in teams),
+                is_team=record.id in leader_ids,
                 parent_agent_id=None,
                 is_self_built=None,
                 created_at=record.created_at,

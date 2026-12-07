@@ -1300,3 +1300,48 @@ def test_owned_name_filter(client):
     assert resp.json()["total"] == 0
     resp = client.get("/agent/owned", params={"name": "   "}, headers=HDR_USER)
     assert resp.json()["total"] == 2  # 全空白不过滤
+
+
+def test_owned_reviewer_sees_all_published(client):
+    """管理员 /owned 跨用户全量（已上架）；普通用户仍只看自己的。"""
+    mine = _create(client, HDR_USER, name="reviewer-scope-mine")
+    other = _create(client, HDR_ALICE, name="reviewer-scope-other")
+    draft = _create(client, HDR_ALICE, name="reviewer-scope-draft")
+    _publish_and_decide(client, mine, HDR_USER, "approve")
+    _publish_and_decide(client, other, HDR_ALICE, "approve")
+    # draft 不发布 → 任何人都看不到
+
+    admin = client.get("/agent/owned?pageSize=100", headers=HDR_REVIEWER)
+    assert admin.status_code == 200
+    admin_ids = {a["id"] for a in admin.json()["agents"]}
+    assert mine in admin_ids and other in admin_ids
+    assert draft not in admin_ids
+    assert all(a["publish_status"] == "approved" for a in admin.json()["agents"])
+
+    user = client.get("/agent/owned?pageSize=100", headers=HDR_USER)
+    user_ids = {a["id"] for a in user.json()["agents"]}
+    assert mine in user_ids and other not in user_ids  # 普通用户仍隔离
+
+    # 管理员保持名称模糊可用（过滤在分页前、total 过滤后计数）
+    resp = client.get(
+        "/agent/owned", params={"name": "reviewer-scope-other"},
+        headers=HDR_REVIEWER,
+    )
+    assert [x["id"] for x in resp.json()["agents"]] == [other]
+    assert resp.json()["total"] == 1
+
+
+def test_owned_reviewer_hides_self_built_members(client):
+    """管理员全量也隐藏自建成员（独属其团），团长保留并标 is_team。"""
+    leader = _create(client, HDR_ALICE, name="reviewer-team-leader", is_team=True)
+    member = _create(
+        client, HDR_ALICE, name="reviewer-team-member",
+        parent_agent_id=leader,
+    )
+    _publish_and_decide(client, leader, HDR_ALICE, "approve")
+    _publish_and_decide(client, member, HDR_ALICE, "approve")
+
+    admin = client.get("/agent/owned?pageSize=100", headers=HDR_REVIEWER)
+    by_id = {a["id"]: a for a in admin.json()["agents"]}
+    assert leader in by_id and by_id[leader]["is_team"] is True
+    assert member not in by_id  # 成员独属其团，管理员视图也不并列
