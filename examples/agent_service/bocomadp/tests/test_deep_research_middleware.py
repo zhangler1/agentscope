@@ -12,6 +12,7 @@ import pytest
 
 from bocomadp.middleware.deep_research_context import (
     DeepResearchContextMiddleware,
+    extract_input_metadata_texts,
     extract_input_texts,
     get_requested_refs,
     get_research_profile,
@@ -85,6 +86,54 @@ def test_extract_msg_list_and_string_content():
 def test_extract_none_input():
     assert extract_input_texts({"input": None}) == []
     assert extract_input_texts({}) == []
+
+
+# ---------------------------------------------------------------------------
+# metadata 兜底：content 文本块上的 metadata
+# ---------------------------------------------------------------------------
+def test_extract_input_metadata_texts_string():
+    data = {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "问题",
+                        "metadata": "@kn:SP1#U1 @kn:SP2#U2",
+                    },
+                ],
+            },
+        ],
+    }
+    assert extract_input_metadata_texts(data) == ["@kn:SP1#U1 @kn:SP2#U2"]
+
+
+def test_extract_input_metadata_texts_list_form():
+    data = {
+        "input": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "问题",
+                    "metadata": ["@kn:SP1#U1", "@kn:SP2#U2"],
+                },
+            ],
+        },
+    }
+    assert extract_input_metadata_texts(data) == ["@kn:SP1#U1", "@kn:SP2#U2"]
+
+
+def test_extract_input_metadata_texts_empty():
+    assert extract_input_metadata_texts({"input": None}) == []
+    assert extract_input_metadata_texts({}) == []
+    assert (
+        extract_input_metadata_texts(
+            {"input": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]},
+        )
+        == []
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +304,81 @@ def test_build_kn_note_empty():
 
 
 # ---------------------------------------------------------------------------
+# metadata 兜底（中间件级）
+# ---------------------------------------------------------------------------
+def _payload_with_metadata(text: str, metadata: str) -> dict:
+    return {
+        "agent_id": "a1",
+        "session_id": "s1",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text, "metadata": metadata},
+                ],
+            },
+        ],
+    }
+
+
+def test_metadata_used_when_text_has_no_kn():
+    """文本里没有 @kn 时，回退读 content 块的 metadata。"""
+
+    async def _scenario() -> None:
+        raw = json.dumps(
+            _payload_with_metadata(
+                "帮我出一份行业深度研究",
+                "@kn:SP1#U1 @kn:SP2#U2",
+            ),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await _run_middleware(
+            DeepResearchContextMiddleware(_CaptureApp()),
+            "/api/chat/",
+            raw,
+        )
+        assert get_requested_refs() == [("SP1", "U1"), ("SP2", "U2")]
+
+    asyncio.run(_scenario())
+
+
+def test_text_kn_wins_over_metadata():
+    """文本里有 @kn 时以文本为准（用户手动选择优先于默认全量）。"""
+
+    async def _scenario() -> None:
+        raw = json.dumps(
+            _payload_with_metadata("@kn:SP9#U9 出份研报", "@kn:SP1#U1 @kn:SP2#U2"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await _run_middleware(
+            DeepResearchContextMiddleware(_CaptureApp()),
+            "/api/chat/",
+            raw,
+        )
+        assert get_requested_refs() == [("SP9", "U9")]
+
+    asyncio.run(_scenario())
+
+
+def test_metadata_without_kn_marker_is_ignored():
+    """metadata 里没有 @kn 标记时不产生引用。"""
+
+    async def _scenario() -> None:
+        raw = json.dumps(
+            _payload_with_metadata("普通问题", "SP1 SP2"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await _run_middleware(
+            DeepResearchContextMiddleware(_CaptureApp()),
+            "/api/chat/",
+            raw,
+        )
+        assert get_requested_refs() == []
+
+    asyncio.run(_scenario())
+
+
+# ---------------------------------------------------------------------------
 # 检索工具：请求级引用优先
 # ---------------------------------------------------------------------------
 def _stub_search(monkeypatch):
@@ -297,11 +421,19 @@ def _stub_search(monkeypatch):
 
 
 def test_request_refs_override_default_spaces(monkeypatch):
-    """带 @kn 时只用引用空间，且不叠加智能体默认空间 / 引用表空间。"""
+    """带 @kn 时只用引用空间，且不叠加智能体默认空间 / 引用表空间。
+
+    ``@kn`` 里的空间必须是**已登记**的（引用登记或智能体自配空间），
+    未登记的整条丢弃、userCode 按登记纠正——登记即授权。
+    """
     from types import SimpleNamespace
 
     cs, agent_config, calls = _stub_search(monkeypatch)
-    refs = [SimpleNamespace(owner_user_code="ownerA", space_code="SP-A")]
+    refs = [
+        SimpleNamespace(owner_user_code="U1", space_code="SP1"),
+        SimpleNamespace(owner_user_code="U1", space_code="SP2"),
+        SimpleNamespace(owner_user_code="U2", space_code="SP3"),
+    ]
 
     asyncio.run(
         cs.search_cross_backend(

@@ -28,7 +28,10 @@ from bocomadp.agent_cross_search_ref import (
     fetch_space_names,
 )
 from bocomadp.market_audit import log_audit
-from bocomadp.reviewer_access import reviewer_resolve_agent
+from bocomadp.reviewer_access import (
+    resolve_agent_owner_id,
+    reviewer_resolve_agent,
+)
 
 logger = logging.getLogger("bocomadp.agent_cross_search_refs")
 
@@ -102,10 +105,11 @@ async def list_cross_search_refs(
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ) -> list[dict]:
-    resolved = await reviewer_resolve_agent(request, user_id, agent_id)
-    if resolved is None:
+    # 只读：按 agent_id 查归属人，共用智能体的用户也能读；写接口仍锁 owner。
+    storage = getattr(request.app.state, "storage", None)
+    owner_id = await resolve_agent_owner_id(storage, agent_id)
+    if owner_id is None:
         raise HTTPException(status_code=404, detail="Agent not found")
-    owner_id, _ = resolved
 
     items = await cross_search_ref_list(owner_id, agent_id)
     return [_item_view(it) for it in items]

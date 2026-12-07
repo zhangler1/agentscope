@@ -49,6 +49,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from agentscope.app.deps import get_current_user_id
 
+from ..reviewer_access import resolve_agent_owner_id
 from ..tool_catalog import (
     AGENT_CREATOR_ID,
     BUILTIN_TOOLS_META,
@@ -374,8 +375,10 @@ async def list_agent_tools(
           ]
         }
     """
-    agent_resolved = await _resolve_framework_agent(request, user_id, agent_id)
-    if agent_resolved is None:
+    # 只读：按 agent_id 查归属人，共用智能体的用户也能看；写接口仍锁 owner。
+    storage = getattr(request.app.state, "storage", None)
+    owner_id = await resolve_agent_owner_id(storage, agent_id)
+    if owner_id is None:
         raise HTTPException(status_code=404, detail="Agent not found")
 
     whitelist = set(_get_enabled_tools(agent_id))

@@ -6,10 +6,11 @@
 
 1. ``reviewer_resolve_owner_id`` 公用工具：reviewer 查别人 → 真实 owner；
    普通用户 → 返回自身（不查库）。
-2. ``GET /agents/{id}/tools``：reviewer 看别人的 → 200；普通用户 → 404。
+2. ``GET /agents/{id}/tools``：reviewer 看别人的 → 200；普通用户 → 200
+   （深度研究共用预配置智能体：三个只读查询对非创建者放开）。
 3. ``GET/PUT /agents/{id}/cross-search-config``、
-   ``GET /agents/{id}/cross-search-refs``：reviewer 以真实 owner 作主键查询
-   （monkeypatch 掉 MySQL 后端避免依赖外部库），普通用户仍 404。
+   ``GET /agents/{id}/cross-search-refs``：一律以真实 owner 作主键查询
+   （monkeypatch 掉 MySQL 后端避免依赖外部库）；写接口（PUT）普通用户仍 404。
 
 pytest-asyncio 未安装：异步逻辑用 asyncio.run() 包裹。
 """
@@ -157,11 +158,10 @@ def test_reviewer_can_list_others_tools(env):
     client = env["client"]
     alice_agent = _create(client, HDR_ALICE, name="alice-agent")
 
-    # 普通用户看 alice 的 → 404（原行为不变）
-    assert (
-        client.get(f"/agents/{alice_agent}/tools", headers=HDR_USER).status_code
-        == 404
-    )
+    # 普通用户看 alice 的 → 200（深度研究共用智能体：只读查询对非创建者放开，
+    # 写接口仍锁死——见 test_admin_others_resources 的 PUT 用例）
+    resp = client.get(f"/agents/{alice_agent}/tools", headers=HDR_USER)
+    assert resp.status_code == 200, resp.text
     # reviewer 看 alice 的 → 200
     resp = client.get(f"/agents/{alice_agent}/tools", headers=HDR_REVIEWER)
     assert resp.status_code == 200, resp.text
@@ -194,13 +194,12 @@ def test_reviewer_sees_others_cross_search_config(env, monkeypatch):
     assert resp.status_code == 200, resp.text
     assert captured["user_id"] == "alice"
 
-    # 普通用户看 alice 的 → 404（看不到别人的）
-    assert (
-        client.get(
-            f"/agents/{alice_agent}/cross-search-config", headers=HDR_USER,
-        ).status_code
-        == 404
+    # 普通用户看 alice 的 → 200（只读查询对非创建者放开），仍以 owner=alice 查询
+    resp = client.get(
+        f"/agents/{alice_agent}/cross-search-config", headers=HDR_USER,
     )
+    assert resp.status_code == 200, resp.text
+    assert captured["user_id"] == "alice"
 
     # alice 自己看 → 仍以 owner=alice 查询
     captured.clear()
@@ -219,6 +218,7 @@ def test_reviewer_sets_others_cross_search_config(env, monkeypatch, caplog):
 
     async def fake_upsert(user_id, agent_id, config):
         captured["user_id"] = user_id
+        captured["config"] = config
 
     monkeypatch.setattr(
         config_router_mod, "cross_search_config_upsert", fake_upsert,
@@ -243,9 +243,42 @@ def test_reviewer_sets_others_cross_search_config(env, monkeypatch, caplog):
         )
     assert resp.status_code == 200, resp.text
     assert captured["user_id"] == "alice"  # 以真实 owner 写回
+    # 管理员代管时 user_code 被纠正为归属人（不是请求头里的 reviewer-1）
+    assert captured["config"].user_code == "alice"
+    assert resp.json()["config"]["user_code"] == "alice"
     assert any(
         "cross_search_config_set_by_admin" in r.message for r in caplog.records
     )
+
+
+def test_owner_put_keeps_own_user_code(env, monkeypatch):
+    """归属人自己 PUT → body.user_code 原样落库（兜底只针对管理员代管）。"""
+    client = env["client"]
+    alice_agent = _create(client, HDR_ALICE, name="alice-agent")
+
+    captured = {}
+
+    async def fake_upsert(user_id, agent_id, config):
+        captured["user_id"] = user_id
+        captured["config"] = config
+
+    monkeypatch.setattr(
+        config_router_mod, "cross_search_config_upsert", fake_upsert,
+    )
+
+    resp = client.put(
+        f"/agents/{alice_agent}/cross-search-config",
+        json={
+            "user_code": "U001",
+            "search_type": "0",
+            "space_code_list": [],
+        },
+        headers=HDR_ALICE,
+    )
+    assert resp.status_code == 200, resp.text
+    assert captured["user_id"] == "alice"
+    assert captured["config"].user_code == "U001"
+    assert resp.json()["config"]["user_code"] == "U001"
 
 
 def test_reviewer_sees_others_cross_search_refs(env, monkeypatch):
@@ -273,13 +306,13 @@ def test_reviewer_sees_others_cross_search_refs(env, monkeypatch):
     assert resp.status_code == 200, resp.text
     assert captured["user_id"] == "alice"
 
-    # 普通用户看 alice 的 → 404
-    assert (
-        client.get(
-            f"/agents/{alice_agent}/cross-search-refs", headers=HDR_USER,
-        ).status_code
-        == 404
+    # 普通用户看 alice 的 → 200（只读查询对非创建者放开），仍以 owner=alice 查询
+    captured.clear()
+    resp = client.get(
+        f"/agents/{alice_agent}/cross-search-refs", headers=HDR_USER,
     )
+    assert resp.status_code == 200, resp.text
+    assert captured["user_id"] == "alice"
 
 
 def test_reviewer_can_read_write_others_memory(env):

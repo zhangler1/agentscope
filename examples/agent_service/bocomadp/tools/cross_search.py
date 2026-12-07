@@ -44,7 +44,9 @@ from ..config.cross_search_config import CrossSearchConfig, get_cross_search_con
 from ..deerflow.custom_params import get_custom_params
 from ._naming import tool_name
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("bocomadp.cross_search")
+#: 事件通道日志（与 events.log 同通道，便于按事件时间线核对检索行为）。
+_events_logger = logging.getLogger("as")
 
 _current_user_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "cross_search_user_id",
@@ -56,15 +58,41 @@ _current_agent_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     default="",
 )
 
+#: 本轮知识库身份（归属人 / 登记读取人 / 参数读取人），未设时按调用人读。
+_current_knowledge_identity: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "cross_search_knowledge_identity",
+    default=None,
+)
 
-async def _get_agent_cross_search_config() -> AgentCrossSearchConfig | None:
-    """从 PG 读取当前智能体的跨知识搜索配置。
+
+def _identity_users() -> tuple[str, str, str]:
+    """返回 ``(调用人, 登记读取人, 参数读取人)``。
+
+    未写入知识库身份时（老路径 / 单测）三者都退回调用人，行为与改造前一致。
+    """
+    caller_id = _current_user_id.get()
+    identity = _current_knowledge_identity.get()
+    if identity is None:
+        return caller_id, caller_id, caller_id
+    return (
+        identity.caller_id or caller_id,
+        identity.registry_user_id or caller_id,
+        identity.params_user_id or caller_id,
+    )
+
+
+async def _get_agent_cross_search_config(
+    user_id: str,
+) -> AgentCrossSearchConfig | None:
+    """从 PG 读取指定用户在当前智能体上的跨知识搜索配置。
 
     优先级：智能体级配置（PG）> config.yaml 全局默认。
     智能体配置由管理接口 ``PUT /agents/{id}/cross-search-config`` 写入，
     与对话请求无关，属于智能体级别（所有会话共享）。
+
+    Args:
+        user_id: 配置所属用户 id（登记读取人 / 参数读取人）。
     """
-    user_id = _current_user_id.get()
     agent_id = _current_agent_id.get()
     if not user_id or not agent_id:
         return None
@@ -348,10 +376,127 @@ async def _post_gateway(
     return _extract_results(payload, keyword)
 
 
+def _resolve_request_refs(
+    request_refs: list[tuple[str, str]],
+    scope_config: AgentCrossSearchConfig | None,
+    refs: list[Any] | None,
+) -> list[tuple[str, str]]:
+    """按登记校验并纠正请求级 ``@kn`` 的 userCode，丢弃未登记的空间。
+
+    "登记"= 当前知识库身份名下的两类授权：
+
+    - 引用登记（``refs``）：``owner_user_code`` + ``space_code``；
+    - 自配空间（``scope_config.space_code_list``）：归属人是
+      ``scope_config.user_code``。
+
+    处理规则：
+
+    - 引用组且 userCode 一致 → 原样保留；
+    - 引用组但 userCode 不一致 → 按登记纠正（info，带原值与新值）；
+    - 自配组 → 纠正为 ``scope_config.user_code``；该值为空 → 无权威值，
+      **不纠正**，沿用前端传的值（info）；
+    - 未登记 → 整条丢弃（warning）：网关不校验调用者身份，未登记就等于
+      绕过授权（方案 §六.0）。
+
+    Returns:
+        `list[tuple[str, str]]`: 纠正后的 ``(space_code, owner_user_code)``。
+    """
+    self_user_code = getattr(scope_config, "user_code", "") or ""
+    self_spaces = set(getattr(scope_config, "space_code_list", None) or [])
+
+    ref_exact: set[tuple[str, str]] = set()
+    ref_owner_by_space: dict[str, str] = {}
+    for item in refs or []:
+        owner = getattr(item, "owner_user_code", "") or ""
+        space = getattr(item, "space_code", "") or ""
+        if not space:
+            continue
+        ref_exact.add((owner, space))
+        ref_owner_by_space.setdefault(space, owner)
+
+    resolved: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _keep(space_code: str, owner_user_code: str) -> None:
+        key = (space_code, owner_user_code)
+        if key in seen:
+            return
+        seen.add(key)
+        resolved.append(key)
+
+    for space_code, user_code in request_refs:
+        if (user_code, space_code) in ref_exact:
+            _keep(space_code, user_code)
+            continue
+
+        registered_owner = ref_owner_by_space.get(space_code)
+        if registered_owner:
+            logger.info(
+                "cross search: @kn userCode corrected by ref registry "
+                "(space=%s, original=%s, corrected=%s)",
+                space_code,
+                user_code,
+                registered_owner,
+            )
+            _events_logger.info(
+                "knowledge refs corrected (space=%s, original=%s, corrected=%s)",
+                space_code,
+                user_code,
+                registered_owner,
+            )
+            _keep(space_code, registered_owner)
+            continue
+
+        if space_code in self_spaces:
+            if not self_user_code:
+                logger.info(
+                    "cross search: @kn userCode kept, no authoritative value "
+                    "(space=%s, user_code=%s)",
+                    space_code,
+                    user_code,
+                )
+                _events_logger.info(
+                    "knowledge refs kept without correction (space=%s, user_code=%s)",
+                    space_code,
+                    user_code,
+                )
+                _keep(space_code, user_code)
+                continue
+            if user_code != self_user_code:
+                logger.info(
+                    "cross search: @kn userCode corrected by agent config "
+                    "(space=%s, original=%s, corrected=%s)",
+                    space_code,
+                    user_code,
+                    self_user_code,
+                )
+                _events_logger.info(
+                    "knowledge refs corrected (space=%s, original=%s, corrected=%s)",
+                    space_code,
+                    user_code,
+                    self_user_code,
+                )
+            _keep(space_code, self_user_code)
+            continue
+
+        logger.warning(
+            "cross search: unregistered @kn space dropped (space=%s, user_code=%s)",
+            space_code,
+            user_code,
+        )
+        _events_logger.warning(
+            "knowledge refs dropped, not registered (space=%s, user_code=%s)",
+            space_code,
+            user_code,
+        )
+    return resolved
+
+
 async def search_cross_backend(
     keyword: str,
     *,
     agent_config: AgentCrossSearchConfig | None = None,
+    scope_config: AgentCrossSearchConfig | None = None,
     refs: list[Any] | None = None,
     request_refs: list[tuple[str, str]] | None = None,
 ) -> str:
@@ -365,6 +510,11 @@ async def search_cross_backend(
     ``request_refs`` 是**请求级**知识空间引用（消息里的 ``@kn:<space>#<user>``）。
     它非空时**只用这些空间**：智能体默认空间与引用登记表里的空间都不参与
     （方案 A：带引用即不叠加默认空间）。为空时行为与现状完全一致。
+
+    Args:
+        agent_config: 检索参数来源（智能体归属人的配置）。
+        scope_config: 检索空间来源（无 ``@kn`` 时用谁的自配空间）；为
+            None 时退回 ``agent_config``。
     """
     config = get_cross_search_config()
     if not config.api_url:
@@ -376,17 +526,25 @@ async def search_cross_backend(
             "cross_search.caller is required. 请在 config.yaml 中配置。",
         )
 
-    # 1) 分组：请求级引用优先；否则自己的空间 + 引用表的空间（按 owner 归组）
+    if scope_config is None:
+        scope_config = agent_config
+
+    # 1) 分组：请求级引用优先；否则自配空间 + 引用表的空间（按 owner 归组）
     groups: list[tuple[str, list[str]]] = []
     if request_refs:
+        resolved_refs = _resolve_request_refs(
+            request_refs,
+            scope_config,
+            refs,
+        )
         by_request_owner: dict[str, list[str]] = {}
-        for space_code, owner_user_code in request_refs:
+        for space_code, owner_user_code in resolved_refs:
             by_request_owner.setdefault(owner_user_code, []).append(space_code)
         groups.extend(by_request_owner.items())
     else:
-        if agent_config is not None and agent_config.space_code_list:
-            self_user_code = agent_config.user_code or config.user_code
-            groups.append((self_user_code, list(agent_config.space_code_list)))
+        if scope_config is not None and scope_config.space_code_list:
+            self_user_code = scope_config.user_code or config.user_code
+            groups.append((self_user_code, list(scope_config.space_code_list)))
         by_owner: dict[str, list[str]] = {}
         for r in (refs or []):
             by_owner.setdefault(r.owner_user_code, []).append(r.space_code)
@@ -411,9 +569,8 @@ async def search_cross_backend(
     return json.dumps(all_results, indent=2, ensure_ascii=False)
 
 
-async def _safe_load_refs() -> list[Any]:
-    """读取当前用户/智能体的引用空间；读失败不影响主搜索（容错）。"""
-    user_id = _current_user_id.get()
+async def _safe_load_refs(user_id: str) -> list[Any]:
+    """读取指定用户在当前智能体上的引用空间；读失败不影响主搜索（容错）。"""
     agent_id = _current_agent_id.get()
     if not user_id or not agent_id:
         return []
@@ -466,8 +623,12 @@ async def _cross_search_tool_impl(keyword: str) -> str:
         keyword: 用户的完整查询语句。禁止提取关键词或修改用户输入、
             必须严格使用用户提供的完整语句。
     """
-    agent_config = await _get_agent_cross_search_config()
-    refs = await _safe_load_refs()
+    _caller_id, registry_user_id, params_user_id = _identity_users()
+    agent_config = await _get_agent_cross_search_config(params_user_id)
+    scope_config = agent_config
+    if registry_user_id != params_user_id:
+        scope_config = await _get_agent_cross_search_config(registry_user_id)
+    refs = await _safe_load_refs(registry_user_id)
     request_refs = _load_request_refs()
 
     if agent_config is not None:
@@ -483,6 +644,7 @@ async def _cross_search_tool_impl(keyword: str) -> str:
         return await search_cross_backend(
             keyword,
             agent_config=agent_config,
+            scope_config=scope_config,
             refs=refs,
             request_refs=request_refs,
         )
@@ -522,4 +684,5 @@ __all__ = [
     "search_cross_backend",
     "_current_user_id",
     "_current_agent_id",
+    "_current_knowledge_identity",
 ]

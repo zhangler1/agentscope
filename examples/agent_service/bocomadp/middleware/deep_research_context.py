@@ -12,7 +12,8 @@
 本中间件只做两件事（**对请求体只读**，解析完原样重放给下游）：
 
 1. 解析用户消息里的 ``@kn:<space_id>#<usercode>`` 标记 → 本次请求限定的
-   知识空间，写入 ContextVar 供检索工具读取；
+   知识空间，写入 ContextVar 供检索工具读取；文本里没有标记时，回退读取
+   ``content`` 文本块上的 ``metadata``（该智能体可用的知识空间清单）；
 2. 解析请求体顶层 ``custom_params.research_profile`` → 归一后的研究配置，
    写入 ContextVar 供提示词中间件渲染。
 
@@ -154,6 +155,52 @@ def _collect_texts(content: Any) -> list[str]:
     return texts
 
 
+def _collect_metadata_texts(content: Any) -> list[str]:
+    """从消息 ``content`` 的文本块里收集 ``metadata`` 字段。
+
+    前端在 ``content`` 的 text 块上带 ``metadata``，内容是该智能体**可用的
+    知识空间清单**（``@kn:<space>#<usercode>`` 空格分隔），用于用户没有手动
+    选择知识空间时的兜底。兼容字符串与字符串数组两种写法。
+    """
+    if not isinstance(content, list):
+        return []
+    texts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        meta = block.get("metadata")
+        if isinstance(meta, str):
+            if meta:
+                texts.append(meta)
+        elif isinstance(meta, list):
+            for item in meta:
+                if isinstance(item, str) and item:
+                    texts.append(item)
+    return texts
+
+
+def extract_input_metadata_texts(data: Any) -> list[str]:
+    """从请求体里收集所有文本块的 ``metadata`` 内容。
+
+    ``input`` 兼容单条 Msg（dict）与 Msg 数组两种形态，与
+    :func:`extract_input_texts` 对齐。
+    """
+    if not isinstance(data, dict):
+        return []
+    payload = data.get("input")
+    if isinstance(payload, dict):
+        messages = [payload]
+    elif isinstance(payload, list):
+        messages = [m for m in payload if isinstance(m, dict)]
+    else:
+        return []
+
+    texts: list[str] = []
+    for message in messages:
+        texts.extend(_collect_metadata_texts(message.get("content")))
+    return texts
+
+
 def extract_input_texts(data: Any) -> list[str]:
     """从请求体里收集所有用户文本。
 
@@ -277,18 +324,32 @@ class DeepResearchContextMiddleware:
                 )
 
         # 2) 知识库引用：@kn:<space>#<usercode>
+        #    优先取消息文本里的标记（用户手动选择的空间）；文本里一个都没有时，
+        #    退回 content 块的 metadata（该智能体可用的知识空间清单）。
         refs: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
+        source = ""
         for text in extract_input_texts(data):
             for ref in parse_kn_refs(text):
                 if ref not in seen:
                     seen.add(ref)
                     refs.append(ref)
+        if refs:
+            source = "text"
+        else:
+            for text in extract_input_metadata_texts(data):
+                for ref in parse_kn_refs(text):
+                    if ref not in seen:
+                        seen.add(ref)
+                        refs.append(ref)
+            if refs:
+                source = "metadata"
         if not refs:
             return
         set_requested_refs(refs)
         logger.info(
-            "DeepResearch: knowledge refs applied: %s",
+            "DeepResearch: knowledge refs applied (source=%s): %s",
+            source,
             ", ".join(f"{space}@{user}" for space, user in refs),
         )
         # 3) 请求级放行检索工具
@@ -297,6 +358,7 @@ class DeepResearchContextMiddleware:
 
 __all__ = [
     "DeepResearchContextMiddleware",
+    "extract_input_metadata_texts",
     "extract_input_texts",
     "get_requested_refs",
     "get_research_profile",
