@@ -215,6 +215,267 @@ async def _scan_workspace_files(
         )
 
 
+#: 一次 exec 扫描时 ``find -maxdepth`` 的上限。
+#: 旧实现（:162）最多递归 ``_MAX_SCAN_DEPTH`` 层目录，其下文件的相对路径
+#: 最多 11 段，故 find 用 11 才能扫出与旧实现完全一致的文件集合。
+_FIND_MAX_DEPTH = _MAX_SCAN_DEPTH + 1
+
+#: ``find -printf`` 输出格式：相对路径 / 类型 / mtime，以 NUL 分隔
+#: （GNU find 扩展；非 GNU userland 会在运行时失败，由调用方回退）。
+_FIND_PRINTF_FORMAT = "%P\\t%y\\t%T@\\0"
+
+
+class OutputsDirMissing(RuntimeError):
+    """outputs 目录不存在（该会话从未写过产物）。"""
+
+
+class FindUnavailable(RuntimeError):
+    """沙箱里的 ``find`` 不支持 ``-printf``（或执行失败）。"""
+
+
+def _format_mtime(mtime: float | None) -> str | None:
+    """把 epoch 秒格式化成统一时间串（取不到返回 None）。"""
+    if mtime is None:
+        return None
+    try:
+        return datetime.fromtimestamp(mtime, tz=UTC).strftime(
+            "%Y-%m-%d %H:%M:%S",
+        )
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_epoch(raw: str) -> float | None:
+    """把 ``find`` 的 ``%T@``（浮点秒）取整成 epoch 秒。"""
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+async def scan_outputs_once(
+    backend,
+    path: str,
+    rel: str,
+) -> list[tuple[str, str | None]]:
+    """一次 exec 扫完 ``path``，返回 ``(virtual_path, modified)`` 列表。
+
+    与 :func:`_scan_workspace_files` 语义等价，但把「列目录 + 逐文件判类型
+    + 逐文件取 mtime」压成一条 ``find -printf``（每目录 1 次 exec，而不是
+    ``1 + 2F`` 次）。隐藏项、内部目录、深度上限、虚拟路径格式与 mtime 格式
+    均与旧实现一致。
+
+    Args:
+        backend: 沙箱后端。
+        path: 待扫描目录（后端侧路径）。
+        rel: 该目录相对工作区根的位置，用于拼虚拟路径。
+
+    Returns:
+        `list[tuple[str, str | None]]`: ``(virtual_path, modified)``。
+
+    Raises:
+        `OutputsDirMissing`: 目录不存在（会话从未写过产物）。
+        `FindUnavailable`: ``find`` 不可用——调用方应回退到
+            :func:`_scan_workspace_files` 逐文件扫描（慢，但结果一致）。
+        `RuntimeError`: 输出无法解析，同样应由调用方回退。
+    """
+    result = await backend.exec_shell(
+        [
+            "find",
+            path,
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            str(_FIND_MAX_DEPTH),
+            "-printf",
+            _FIND_PRINTF_FORMAT,
+        ],
+    )
+    if not result.ok():
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace")
+        if "No such file" in stderr or "not found" in stderr.lower():
+            raise OutputsDirMissing(stderr.strip()[:200])
+        raise FindUnavailable("find -printf is unavailable")
+    entries: list[tuple[str, str, str]] = []
+    for chunk in (result.stdout or b"").split(b"\0"):
+        if not chunk:
+            continue
+        parts = chunk.split(b"\t")
+        if len(parts) != 3:
+            raise RuntimeError("unexpected find output")
+        entries.append(
+            (
+                parts[0].decode("utf-8", errors="surrogateescape"),
+                parts[1].decode("utf-8", errors="replace"),
+                parts[2].decode("utf-8", errors="replace"),
+            ),
+        )
+
+    files: list[tuple[str, str | None]] = []
+    for rel_path, kind, raw_mtime in entries:
+        segments = [seg for seg in rel_path.split("/") if seg]
+        if not segments:
+            continue
+        # 隐藏项与内部目录：旧实现在任意层级都跳过，此处按路径分段判定。
+        if any(
+            seg.startswith(".") or seg in _EXCLUDED_DIRS for seg in segments
+        ):
+            continue
+        if kind == "d":
+            # 目录本身不是产物；其内容已由 find 一并列出。
+            continue
+        entry_path = backend.join_path(path, *segments)
+        epoch = _parse_epoch(raw_mtime)
+        if kind == "l":
+            # 符号链接：旧实现用 is_dir（跟随链接）判定，指向目录的要递归。
+            if await backend.is_dir(entry_path):
+                sub_files: list[WorkspaceFileInfo] = []
+                await _scan_workspace_files(
+                    backend,
+                    entry_path,
+                    f"{rel}/{rel_path}",
+                    len(segments),
+                    sub_files,
+                    with_size=False,
+                )
+                files.extend(
+                    (item.virtual_path, item.modified) for item in sub_files
+                )
+                continue
+            # 链接指向文件：旧实现取的是目标文件的 mtime（stat 跟随链接）。
+            files.append(
+                (
+                    f"{WORKSPACE_VIRTUAL_PREFIX}/{rel}/{rel_path}",
+                    _format_mtime(await backend.stat_mtime(entry_path)),
+                ),
+            )
+            continue
+        files.append(
+            (
+                f"{WORKSPACE_VIRTUAL_PREFIX}/{rel}/{rel_path}",
+                # mtime 可能是 0（文件被拷进沙箱时丢了时间戳，ls 也显示
+                # 1970-01-01）：沙箱实测 stat 与 find 给的值一致，故直接
+                # 采用 find 的值，不为复核再多花一次 exec。
+                _format_mtime(epoch),
+            ),
+        )
+    return files
+
+
+#: 多会话一次扫描时 ``find -maxdepth`` 的上限：会话目录根 → ``<sid>/
+#: user-data/outputs`` 占 3 段，outputs 内部最多 ``_FIND_MAX_DEPTH`` 段。
+_FIND_MULTI_MAX_DEPTH = 3 + _FIND_MAX_DEPTH
+
+
+async def scan_outputs_multi(
+    backend,
+    root: str,
+    session_ids: frozenset[str] | set[str],
+) -> dict[str, list[tuple[str, str | None]]]:
+    """一次 exec 扫出多个会话的交付物（共享 PVC 模式）。
+
+    ``root`` 是会话目录根（``/workspace/sessions``），其下每个子目录是一个
+    会话工作区，交付物位于 ``<session_id>/user-data/outputs/``。一条
+    ``find`` 扫完整棵树，再按路径首段解析回会话编号。
+
+    返回的 ``virtual_path`` 与逐会话扫描保持一致（相对会话工作区），
+    因此去重键与 ``report_id`` 三元组都不变。
+
+    Args:
+        backend: 沙箱后端。
+        root: 会话目录根。
+        session_ids: 允许参与的会话编号（其余会话的文件一律丢弃）。
+
+    Returns:
+        `dict[str, list[tuple[str, str | None]]]`: 会话编号 → 文件列表。
+
+    Raises:
+        `OutputsDirMissing`: 会话目录根不存在（该智能体还没有会话产物）。
+        `FindUnavailable`: ``find`` 不支持 ``-printf``（调用方回退）。
+        `RuntimeError`: 输出无法解析（调用方回退）。
+    """
+    prune_args: list[str] = []
+    for name in sorted(_EXCLUDED_DIRS):
+        prune_args += ["-path", f"{root}/*/{name}"]
+    result = await backend.exec_shell(
+        [
+            "find",
+            root,
+            "(",
+            *prune_args,
+            ")",
+            "-prune",
+            "-o",
+            "-maxdepth",
+            str(_FIND_MULTI_MAX_DEPTH),
+            "-path",
+            f"*/{DEFAULT_USER_DATA_DIR}/{DEFAULT_USER_OUTPUTS_DIR}/*",
+            "-printf",
+            _FIND_PRINTF_FORMAT,
+        ],
+    )
+    if not result.ok():
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace")
+        if "No such file" in stderr or "not found" in stderr.lower():
+            raise OutputsDirMissing(stderr.strip()[:200])
+        raise FindUnavailable("find -printf is unavailable")
+
+    files: dict[str, list[tuple[str, str | None]]] = {}
+    for chunk in (result.stdout or b"").split(b"\0"):
+        if not chunk:
+            continue
+        parts = chunk.split(b"\t")
+        if len(parts) != 3:
+            raise RuntimeError("unexpected find output")
+        rel_path = parts[0].decode("utf-8", errors="surrogateescape")
+        kind = parts[1].decode("utf-8", errors="replace")
+        raw_mtime = parts[2].decode("utf-8", errors="replace")
+        segments = [seg for seg in rel_path.split("/") if seg]
+        # 路径形如 <session_id>/user-data/outputs/<...>
+        if len(segments) < 4:
+            continue
+        session_id = segments[0]
+        if session_id not in session_ids:
+            continue
+        tail = segments[3:]
+        if any(
+            seg.startswith(".") or seg in _EXCLUDED_DIRS for seg in tail
+        ):
+            continue
+        if kind == "d":
+            continue
+        entry_path = backend.join_path(root, *segments)
+        if kind == "l":
+            # 符号链接：与逐会话扫描一致——指向目录的递归扫描，指向文件的
+            # 取目标文件 mtime。
+            if await backend.is_dir(entry_path):
+                sub_files: list[WorkspaceFileInfo] = []
+                await _scan_workspace_files(
+                    backend,
+                    entry_path,
+                    f"{DEFAULT_USER_DATA_DIR}/{DEFAULT_USER_OUTPUTS_DIR}"
+                    f"/{'/'.join(tail)}",
+                    0,
+                    sub_files,
+                    with_size=False,
+                )
+                files.setdefault(session_id, []).extend(
+                    (item.virtual_path, item.modified) for item in sub_files
+                )
+                continue
+            modified = _format_mtime(await backend.stat_mtime(entry_path))
+        else:
+            modified = _format_mtime(_parse_epoch(raw_mtime))
+        files.setdefault(session_id, []).append(
+            (
+                f"{WORKSPACE_VIRTUAL_PREFIX}/{DEFAULT_USER_DATA_DIR}/"
+                f"{DEFAULT_USER_OUTPUTS_DIR}/{'/'.join(tail)}",
+                modified,
+            ),
+        )
+    return files
+
+
 @workspace_files_router.get("/files", response_model=WorkspaceFilesListResponse)
 async def list_workspace_files(
     agent_id: str = Query(...),

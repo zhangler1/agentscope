@@ -89,6 +89,22 @@ DEFAULT_USER_OUTPUTS_DIR = "outputs"
 #: ``/workspace/sessions/{id}`` both isolate uploads per session).
 DEFAULT_USER_UPLOADS_DIR = "uploads"
 
+#: 共享 PVC 模式下会话工作目录的根（其下每个子目录 = 一个会话）。
+SESSIONS_ROOT_DIR = f"{POD_WORKDIR}/sessions"
+
+
+def session_workdir(session_id: str) -> str:
+    """共享 PVC 模式下某会话的工作目录（会话目录规则的唯一来源）。"""
+    return f"{SESSIONS_ROOT_DIR}/{session_id}"
+
+
+def session_outputs_dir(session_id: str) -> str:
+    """共享 PVC 模式下某会话的交付物目录。"""
+    return (
+        f"{session_workdir(session_id)}"
+        f"/{DEFAULT_USER_DATA_DIR}/{DEFAULT_USER_OUTPUTS_DIR}"
+    )
+
 
 _K8S_LABEL_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9-_.]")
 
@@ -232,7 +248,7 @@ class SharedPvcK8sWorkspace(K8sWorkspace):
         self._run_active: bool = False
 
         # ── 覆盖工作目录为 session 子目录 ──
-        self.workdir = f"{POD_WORKDIR}/sessions/{self._session_id}"
+        self.workdir = session_workdir(self._session_id)
 
         # ── 更新 instructions：描述真实的共享 PVC 布局 ──
         # 不能直接用 DEFAULT_WORKSPACE_INSTRUCTIONS，因为它的
