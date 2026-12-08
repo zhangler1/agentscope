@@ -339,6 +339,19 @@ def fake_redis() -> FakeRedis:
     return FakeRedis()
 
 
+@pytest.fixture(autouse=True)
+def _clear_reports_list_cache():
+    """报告列表带进程内缓存：用例之间清干净，避免用例之间互相串味。"""
+    try:
+        from bocomadp.routers import reports as reports_module
+    except Exception:  # noqa: BLE001 —— 依赖不全时不影响其它用例
+        yield
+        return
+    reports_module._list_cache.clear()
+    yield
+    reports_module._list_cache.clear()
+
+
 # ---------------------------------------------------------------------------
 # SDK 版记忆包测试 fixtures（自 bocom 测试迁移）
 #
