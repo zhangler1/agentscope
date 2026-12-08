@@ -333,17 +333,29 @@ async def fetch_daily(
         .group_by(day_sessions)
     )
 
-    role_user = messages_t.c.payload["role"].as_string() == "user"
-    role_assistant = messages_t.c.payload["role"].as_string() == "assistant"
-    calls = messages_t.c.payload["metadata"]["context_usage"]["calls"].as_integer()
-    message_stmt = (
-        select(
-            day_messages.label("d"),
-            func.count(distinct(sessions_t.c.user_id)).label("active_users"),
+    # 指定智能体时才需要交互轮数与模型调用次数（逐行解析 payload 的开销
+    # 随消息量线性增长）。全量视图下这两项对外恒为 null（``days`` 组装处
+    # 已按 ``agent_id`` 置 None），因此不读 payload——消息侧退化为纯索引
+    # 扫描，完全不碰大 JSON 行。
+    if agent_id:
+        role_user = messages_t.c.payload["role"].as_string() == "user"
+        role_assistant = messages_t.c.payload["role"].as_string() == "assistant"
+        calls = (
+            messages_t.c.payload["metadata"]["context_usage"]["calls"].as_integer()
+        )
+        metric_columns = [
             func.sum(case((role_user, 1), else_=0)).label("user_turns"),
             func.sum(
                 case((role_assistant, func.coalesce(calls, 0)), else_=0),
             ).label("model_calls"),
+        ]
+    else:
+        metric_columns = []
+    message_stmt = (
+        select(
+            day_messages.label("d"),
+            func.count(distinct(sessions_t.c.user_id)).label("active_users"),
+            *metric_columns,
         )
         .select_from(
             messages_t.join(sessions_t, messages_t.c.session_id == sessions_t.c.id),
@@ -365,11 +377,12 @@ async def fetch_daily(
         sessions_by_day[_as_day_key(row[0])] = int(row[1] or 0)
     metrics_by_day: dict[str, tuple[int, int, int]] = {}
     for row in message_rows:
-        metrics_by_day[_as_day_key(row[0])] = (
-            int(row[1] or 0),
-            int(row[2] or 0),
-            int(row[3] or 0),
-        )
+        active_users = int(row[1] or 0)
+        if agent_id:
+            turns, call_sum = int(row[2] or 0), int(row[3] or 0)
+        else:
+            turns = call_sum = 0
+        metrics_by_day[_as_day_key(row[0])] = (active_users, turns, call_sum)
 
     days: list[dict[str, Any]] = []
     for key in day_keys(start_utc, end_utc):
