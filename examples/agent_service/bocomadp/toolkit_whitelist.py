@@ -201,6 +201,104 @@ async def _materialize_memory_mcp(toolkit: Any) -> None:
                 group.tools.append(tool)
         group.mcps = remaining
 
+def _mask_token(token: str) -> str:
+    """日志脱敏：只留首尾若干位，避免 token 明文落盘。"""
+    if not token:
+        return "<empty>"
+    if len(token) <= 10:
+        return token[:2] + "***" + token[-2:]
+    return token[:4] + "***" + token[-4:]
+
+
+async def _attach_main_process_direct_mcps(toolkit: Any, agent_id: str) -> None:
+    """按 agent 白名单，把带当次 guwp-token 的 MCPClient 注入 Toolkit。
+
+    每个 chat run 调一次：从 ContextVar 取 token，对勾选的 MCP 调用各自的
+    ``build(token)`` 生成一个**全新的普通 MCPClient**（url / 静态头由各
+    ``custom/`` 模块手写），再 ``list_tools()`` 一次并把工具展开到
+    ``group.tools``。实例绝不缓存复用，否则不同用户的 token 会串号。
+
+    这些 MCP 不在 ``workspace.list_mcps()`` 里（不进 ``.mcp`` / 沙箱
+    网关），注册表里的无 token 描述实例只用于目录展示，绝不注入。
+    无 token / 连不上 / 工具列表为空都只打日志并跳过，不抛异常。
+    """
+    from bocomadp.mcp import (
+        MAIN_PROCESS_DIRECT_MCP_NAMES,
+        get_direct_mcp_builders,
+    )
+    from bocomadp.routers.agent_tools import _tool_whitelists
+    from bocomadp.tools.agent_factory_tools import _current_token
+
+    enabled = set(_tool_whitelists.get(agent_id, []))
+    wanted = MAIN_PROCESS_DIRECT_MCP_NAMES & enabled
+    if not wanted or toolkit is None:
+        return
+
+    token = (_current_token.get() or "").strip()
+    if not token:
+        logger.warning(
+            "main-process-direct mcp: 无 guwp-token，跳过 %s",
+            sorted(wanted),
+        )
+        return
+
+    builders = get_direct_mcp_builders()
+    groups = getattr(toolkit, "tool_groups", None) or []
+    basic = next(
+        (g for g in groups if getattr(g, "name", "") == "basic"),
+        None,
+    )
+    if basic is None:
+        logger.warning(
+            "main-process-direct mcp: toolkit 无 basic 工具组，跳过注入",
+        )
+        return
+
+    tools = list(getattr(basic, "tools", None) or [])
+    for name in sorted(wanted):
+        builder = builders.get(name)
+        if builder is None:
+            logger.warning(
+                "main-process-direct mcp: %r 没有 build 工厂，跳过",
+                name,
+            )
+            continue
+
+        # 每次 run 新建一个普通 MCPClient，token 只属于这个实例。
+        client = builder(token)
+        try:
+            mcp_tools = await client.list_tools()
+        except Exception as exc:  # noqa: BLE001 —— 不可用不阻断对话
+            logger.warning(
+                "main-process-direct mcp: %r list_tools 失败(token=%s)，"
+                "跳过挂载该 MCP 的工具: %s",
+                name,
+                _mask_token(token),
+                exc,
+            )
+            continue
+
+        if not mcp_tools:
+            logger.warning(
+                "main-process-direct mcp: %r 工具列表为空"
+                "(token 可能已过期，token=%s)，跳过挂载该 MCP 的工具",
+                name,
+                _mask_token(token),
+            )
+            continue
+
+        tools.extend(mcp_tools)
+        logger.info(
+            "main-process-direct mcp: 挂载 %r 的 %d 个工具"
+            " (agent=%s, token=%s)",
+            name,
+            len(mcp_tools),
+            agent_id,
+            _mask_token(token),
+        )
+    basic.tools = tools
+
+
 _original_get_toolkit: Any = None
 
 _restricted_tool_names: set[str] = set()
@@ -248,6 +346,13 @@ async def _whitelisted_get_toolkit(*args: Any, **kwargs: Any):
 
     agent_record = kwargs.get("agent_record")
     agent_id = getattr(agent_record, "id", "") or ""
+
+    # 主进程直连 MCP 不在 workspace.list_mcps() 里，按 agent 白名单
+    # 在这里按当次 token 新建实例并注入；失败只记日志，不阻断对话。
+    try:
+        await _attach_main_process_direct_mcps(toolkit, agent_id)
+    except Exception:  # noqa: BLE001 —— 注入失败不阻断对话
+        logger.exception("main-process-direct mcp: inject failed")
 
     from bocomadp.routers.agent_tools import _tool_whitelists
     from bocomadp.tools.enterprise import usable_enterprise_tool_names

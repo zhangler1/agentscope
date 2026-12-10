@@ -303,8 +303,20 @@ _AGENT_CREATOR_SYSTEM_PROMPT = (
 # 不再手写 build_default_mcps()。新增 MCP：在 mcp/builtin_mcps.py
 # 或 mcp/custom/xxx.py 导出 MCPClient 实例即可，重启生效。
 def build_default_mcps() -> list:
-    """返回注册表中的 MCPClient 实例列表。"""
-    return mcp_registry.list_mcps()
+    """返回注册表中需要挂进 workspace 的 MCPClient 实例列表。
+
+    主进程直连 MCP（``MAIN_PROCESS_DIRECT_MCP_NAMES``）不在这里返回：
+    它们既不能被写进 ``.mcp``，也不能交给沙箱 MCP 网关在启动期做
+    无 token 的连通性校验。改由 ``toolkit_whitelist`` 按 agent 白名单
+    直接注入 Toolkit，其余 MCP 的行为保持不变。
+    """
+    from bocomadp.mcp import MAIN_PROCESS_DIRECT_MCP_NAMES
+
+    return [
+        mcp
+        for mcp in mcp_registry.list_mcps()
+        if getattr(mcp, "name", "") not in MAIN_PROCESS_DIRECT_MCP_NAMES
+    ]
 
 
 # 会话维度的 guwp token 存储：
@@ -992,9 +1004,15 @@ def _configurable_tool_names() -> list[str]:
     names.update(meta["name"] for meta in FRAMEWORK_TOOLS_META)
     names.update(enterprise_tool_names())
     names.update(tool_registry.list_tool_names())
+    # 主进程直连 MCP 依赖请求级 guwp-token，必须像其它工具一样由
+    # 管理员手动配置；不能因为"agent-creator 拥有全部可配置工具"而
+    # 自动放行。注意 agent_tools_router 的 _configurable_tool_names()
+    # 仍保留这些名字，PUT /agents/{id}/tools 才能正常启用。
+    from bocomadp.mcp import MAIN_PROCESS_DIRECT_MCP_NAMES
+
     for mcp in mcp_registry.list_mcps():
         name = getattr(mcp, "name", "") or ""
-        if name:
+        if name and name not in MAIN_PROCESS_DIRECT_MCP_NAMES:
             names.add(name)
     return sorted(names)
 

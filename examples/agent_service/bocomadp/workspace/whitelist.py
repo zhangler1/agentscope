@@ -120,7 +120,14 @@ class _WhitelistWorkspaceProxy(WorkspaceBase):
                 getattr(m, "name", ""): m
                 for m in self._mcp_registry.list_mcps()
             }
+            # 主进程直连 MCP 不注册进 workspace / .mcp / 沙箱网关：
+            # 启动期没有 guwp-token，网关的 add_mcp 会做连通性校验并
+            # 失败；它们改由 toolkit_whitelist 按白名单注入 Toolkit。
+            from bocomadp.mcp import MAIN_PROCESS_DIRECT_MCP_NAMES
+
             for name in missing_names:
+                if name in MAIN_PROCESS_DIRECT_MCP_NAMES:
+                    continue
                 spec = registry_map.get(name)
                 if spec is None:
                     continue
