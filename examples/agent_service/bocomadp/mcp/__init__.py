@@ -11,6 +11,9 @@ MEMORY_MCP_NAME = "euvd-memory"
 #: ``mcp__in-line-tool-gateway__``）。
 IN_LINE_TOOL_GATEWAY_NAME = "in-line-tool-gateway"
 
+#: zwbl MCP 的客户端名（工具名前缀 ``mcp__zwbl__``）。
+ZWBL_MCP_NAME = "zwbl"
+
 #: 只在应用主进程内直连、不写入 workspace ``.mcp`` / 不经沙箱 MCP 网关的
 #: MCP 名集合。这些客户端的请求头依赖当前 chat 请求（guwp-token）：
 #: 注册到网关会在启动期无 token 的连通性校验里失败。它们改由
@@ -21,7 +24,7 @@ IN_LINE_TOOL_GATEWAY_NAME = "in-line-tool-gateway"
 #:      ``MCPClient``，并导出一个无 token 的描述实例供注册表扫描；
 #:   2) 把名字加进本集合，并在 :func:`get_direct_mcp_builders` 里登记。
 MAIN_PROCESS_DIRECT_MCP_NAMES: frozenset[str] = frozenset(
-    {IN_LINE_TOOL_GATEWAY_NAME},
+    {IN_LINE_TOOL_GATEWAY_NAME, ZWBL_MCP_NAME},
 )
 
 
@@ -32,9 +35,11 @@ def get_direct_mcp_builders() -> dict:
     完成后再加载，避免循环导入。
     """
     from .custom.in_line_tool_gateway import build as build_in_line_gateway
+    from .custom.zwbl import build as build_zwbl
 
     return {
         IN_LINE_TOOL_GATEWAY_NAME: build_in_line_gateway,
+        ZWBL_MCP_NAME: build_zwbl,
     }
 
 
@@ -42,6 +47,7 @@ __all__ = [
     "McpRegistry",
     "MEMORY_MCP_NAME",
     "IN_LINE_TOOL_GATEWAY_NAME",
+    "ZWBL_MCP_NAME",
     "MAIN_PROCESS_DIRECT_MCP_NAMES",
     "get_direct_mcp_builders",
 ]
