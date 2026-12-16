@@ -17,49 +17,56 @@ def _install(
     config: object | None = None,
     refs: list | None = None,
     error: Exception | None = None,
-) -> None:
-    """替换两个存储层读取函数。"""
+) -> dict:
+    """替换两个存储层读取函数，并记录调用次数（防止 patch 错目标假绿）。"""
+    calls = {"get": 0, "list": 0}
 
-    async def fake_get(user_id: str, agent_id: str):
+    async def fake_get(agent_id: str):
+        calls["get"] += 1
         if error is not None:
             raise error
         return config
 
-    async def fake_list(user_id: str, agent_id: str):
+    async def fake_list(agent_id: str):
+        calls["list"] += 1
         if error is not None:
             raise error
         return refs or []
 
     monkeypatch.setattr(
-        "bocomadp.agent_cross_search_config.cross_search_config_get",
+        "bocomadp.agent_cross_search_config.cross_search_config_get_by_agent",
         fake_get,
     )
     monkeypatch.setattr(
         "bocomadp.agent_cross_search_ref.cross_search_ref_list",
         fake_list,
     )
+    return calls
 
 
 def test_not_configured_no_auto_tools(monkeypatch):
     """两张表都空 → 不自动放行任何工具。"""
-    _install(monkeypatch)
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    calls = _install(monkeypatch)
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
+    # mock 必须真的被走到（patch 错目标会假绿）
+    assert calls == {"get": 1, "list": 1}
 
 
 def test_own_space_enables_search_tool(monkeypatch):
     """自配空间表有空间码 → 自动放行 1 个工具。"""
-    _install(
+    calls = _install(
         monkeypatch,
         config=types.SimpleNamespace(space_code_list=["SP0000123"]),
     )
-    names = asyncio.run(knowledge_space_auto_tools("u1", "a1"))
+    names = asyncio.run(knowledge_space_auto_tools("a1"))
     assert len(names) == 1
+    assert calls["get"] == 1
 
 
 def test_referenced_space_enables_search_tool(monkeypatch):
     """只配了引用登记的空间 → 同样自动放行。"""
     _install(monkeypatch, refs=[types.SimpleNamespace(space_code="SP0000456")])
-    names = asyncio.run(knowledge_space_auto_tools("u1", "a1"))
+    names = asyncio.run(knowledge_space_auto_tools("a1"))
     assert len(names) == 1
 
 
@@ -69,7 +76,7 @@ def test_empty_space_list_is_not_configured(monkeypatch):
         monkeypatch,
         config=types.SimpleNamespace(user_code="", space_code_list=[]),
     )
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
 
 
 def test_user_code_only_is_not_configured(monkeypatch):
@@ -82,7 +89,7 @@ def test_user_code_only_is_not_configured(monkeypatch):
         monkeypatch,
         config=types.SimpleNamespace(user_code="e2e", space_code_list=[]),
     )
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
 
 
 def test_disabled_team_space_column_is_not_configured(monkeypatch):
@@ -95,7 +102,7 @@ def test_disabled_team_space_column_is_not_configured(monkeypatch):
             team_space_code_list=["TEAM001"],
         ),
     )
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
 
 
 def test_tag_only_is_not_configured(monkeypatch):
@@ -108,7 +115,7 @@ def test_tag_only_is_not_configured(monkeypatch):
             customized_tag_list=["tag1"],
         ),
     )
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
 
 
 def test_config_row_without_spaces_is_not_configured(monkeypatch):
@@ -123,13 +130,13 @@ def test_config_row_without_spaces_is_not_configured(monkeypatch):
             psnl_category_id_list=None,
         ),
     )
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
 
 
 def test_query_error_degrades_to_no_auto_tools(monkeypatch):
     """查询异常 → 按未配置处理，不抛异常（不影响智能体创建）。"""
     _install(monkeypatch, error=RuntimeError("db down"))
-    assert asyncio.run(knowledge_space_auto_tools("u1", "a1")) == set()
+    assert asyncio.run(knowledge_space_auto_tools("a1")) == set()
 
 
 def test_auto_tool_name_matches_runtime_tool_name(monkeypatch):
@@ -145,5 +152,5 @@ def test_auto_tool_name_matches_runtime_tool_name(monkeypatch):
         monkeypatch,
         config=types.SimpleNamespace(space_code_list=["SP0000123"]),
     )
-    names = asyncio.run(knowledge_space_auto_tools("u1", "a1"))
+    names = asyncio.run(knowledge_space_auto_tools("a1"))
     assert names == {getattr(cross_search_tool, "name", "")}

@@ -2,9 +2,10 @@
 """Per-agent 跨知识搜索「引用别人的知识空间」存储：MySQL 表。
 
 现有 ``agent_cross_search_configs`` 存"用户自己拥有的知识空间"（主键
-user_id+agent_id，user_code 单值）。本模块新增独立的引用表，支持同一用户
-在同一智能体上引用多个不同创建者（owner_user_code）的知识空间，运行时由
-cross_search 工具按 owner 分组、多次调网关合并结果。
+user_id+agent_id，user_code 单值）。本模块的引用表按**智能体级共享**设计：
+同一智能体可引用多个不同创建者（owner_user_code）的知识空间，所有使用者
+（含普通会话、不带 @kn 的用户）都能检索到；运行时由 cross_search 工具按
+owner 分组、多次调网关合并结果。
 
 设计约束：引用表与配置表完全解耦，现有 cross-search-config 接口/表/模型
 零改动（见 docs/agent-cross-search-ref-design.md）。
@@ -33,18 +34,17 @@ logger = logging.getLogger("bocomadp.agent_cross_search_ref")
 
 # owner 对齐接口上限 64，space_code/space_name 统一收 128；agent_id 与
 # agent_cross_search_configs 表对齐收 255。
-# 四列联合唯一键 (128+255+64+128)*4=2300 字节，低于 MySQL 3072 字节索引上限。
+# 引用是智能体级共享配置：唯一键三列 (255+64+128)*4=1788 字节，
+# 低于 MySQL 3072 字节索引上限；不建 agent_id 单列索引（左前缀已覆盖）。
 _CREATE_TABLE_SQL = (
     "CREATE TABLE IF NOT EXISTS agent_cross_search_refs ("
     "id BIGINT AUTO_INCREMENT PRIMARY KEY, "
-    "user_id VARCHAR(128) NOT NULL, "
     "agent_id VARCHAR(255) NOT NULL, "
     "owner_user_code VARCHAR(64) NOT NULL, "
     "space_code VARCHAR(128) NOT NULL, "
     "space_name VARCHAR(128) NOT NULL DEFAULT '', "
     "created_at DATETIME NOT NULL, "
-    "UNIQUE KEY uq_ref (user_id, agent_id, owner_user_code, space_code), "
-    "KEY idx_user_agent (user_id, agent_id)"
+    "UNIQUE KEY uq_ref (agent_id, owner_user_code, space_code)"
     ")"
 )
 
@@ -53,9 +53,8 @@ _CREATE_TABLE_SQL = (
 
 
 class RefSpaceItem(BaseModel):
-    """一条「引用别人的知识空间」记录。"""
+    """一条「引用别人的知识空间」记录（智能体级共享，不带使用者维度）。"""
 
-    user_id: str
     agent_id: str
     owner_user_code: str
     space_code: str
@@ -88,7 +87,69 @@ async def _ensure_table() -> None:
 
     async with engine.begin() as conn:
         await conn.execute(text(_CREATE_TABLE_SQL))
+    await _migrate_legacy_user_id(engine)
     _initialized_for = engine
+
+
+async def _migrate_legacy_user_id(engine: Any) -> None:
+    """旧表升级：发现 user_id 列就自动去重并切成智能体级三列唯一键。
+
+    仅 MySQL 方言执行（新库走 CREATE TABLE 已是目标结构，检测不到旧列
+    就什么都不做）；去重保留 created_at 最新一行（并列取 id 大的），
+    再用单条原子 ALTER 完成删索引/删列/建新唯一键。任何失败只告警，
+    不阻断建表与读流程；写入端会在下次 PUT 时显式报错便于发现。
+    """
+    dialect = getattr(engine, "dialect", None)
+    if dialect is None or getattr(dialect, "name", "") != "mysql":
+        return
+    from sqlalchemy import text
+
+    try:
+        async with engine.begin() as conn:
+            has_col = (
+                await conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        "WHERE table_schema = DATABASE() "
+                        "AND table_name = 'agent_cross_search_refs' "
+                        "AND column_name = 'user_id'"
+                    )
+                )
+            ).scalar()
+        if not has_col:
+            return
+        # 1) 去重：同 (agent_id, owner_user_code, space_code) 保留最新行
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "DELETE r1 FROM agent_cross_search_refs r1 "
+                    "JOIN agent_cross_search_refs r2 "
+                    "ON r1.agent_id = r2.agent_id "
+                    "AND r1.owner_user_code = r2.owner_user_code "
+                    "AND r1.space_code = r2.space_code "
+                    "AND (r1.created_at < r2.created_at "
+                    "OR (r1.created_at = r2.created_at AND r1.id < r2.id))"
+                )
+            )
+        # 2) 单条原子 ALTER：删旧索引 + 删列 + 建三列唯一键
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "ALTER TABLE agent_cross_search_refs "
+                    "DROP INDEX uq_ref, DROP INDEX idx_user_agent, "
+                    "DROP COLUMN user_id, "
+                    "ADD UNIQUE KEY uq_ref "
+                    "(agent_id, owner_user_code, space_code)"
+                )
+            )
+        logger.info(
+            "agent_cross_search_refs: legacy user_id column migrated"
+        )
+    except Exception:  # noqa: BLE001 —— 迁移失败不阻断主流程
+        logger.warning(
+            "agent_cross_search_refs: legacy user_id migration failed",
+            exc_info=True,
+        )
 
 
 async def fetch_space_names(owner_user_code: str) -> dict[str, str]:
@@ -156,13 +217,12 @@ async def fetch_space_names(owner_user_code: str) -> dict[str, str]:
 
 
 async def cross_search_ref_upsert(
-    user_id: str,
     agent_id: str,
     owner_user_code: str,
     space_code: str,
     space_name: str = "",
 ) -> None:
-    """新增/更新一条引用。靠 UNIQUE(user_id,agent_id,owner_user_code,space_code)
+    """新增/更新一条引用。靠 UNIQUE(agent_id,owner_user_code,space_code)
     防重，重复引用同一空间不会报错（刷新 created_at 和 space_name）。"""
     await _ensure_table()
     engine = await _get_engine()
@@ -172,15 +232,14 @@ async def cross_search_ref_upsert(
         await conn.execute(
             text(
                 "INSERT INTO agent_cross_search_refs "
-                "(user_id, agent_id, owner_user_code, space_code, space_name, "
+                "(agent_id, owner_user_code, space_code, space_name, "
                 "created_at) "
-                "VALUES (:user_id, :agent_id, :owner_user_code, :space_code, "
+                "VALUES (:agent_id, :owner_user_code, :space_code, "
                 ":space_name, :ts) "
                 "ON DUPLICATE KEY UPDATE created_at = VALUES(created_at), "
                 "space_name = VALUES(space_name)"
             ),
             {
-                "user_id": user_id,
                 "agent_id": agent_id,
                 "owner_user_code": owner_user_code,
                 "space_code": space_code,
@@ -191,10 +250,9 @@ async def cross_search_ref_upsert(
 
 
 async def cross_search_ref_list(
-    user_id: str,
     agent_id: str,
 ) -> list[RefSpaceItem]:
-    """列出该用户在该智能体引用的所有空间（按登录用户 + 智能体隔离）。"""
+    """列出该智能体引用的所有空间（智能体级共享，所有使用者可读）。"""
     await _ensure_table()
     engine = await _get_engine()
     from sqlalchemy import text
@@ -203,18 +261,17 @@ async def cross_search_ref_list(
         rows = (
             await conn.execute(
                 text(
-                    "SELECT user_id, agent_id, owner_user_code, space_code, "
+                    "SELECT agent_id, owner_user_code, space_code, "
                     "space_name, created_at "
                     "FROM agent_cross_search_refs "
-                    "WHERE user_id = :user_id AND agent_id = :agent_id "
+                    "WHERE agent_id = :agent_id "
                     "ORDER BY created_at ASC, id ASC"
                 ),
-                {"user_id": user_id, "agent_id": agent_id},
+                {"agent_id": agent_id},
             )
         ).mappings().all()
     return [
         RefSpaceItem(
-            user_id=r["user_id"],
             agent_id=r["agent_id"],
             owner_user_code=r["owner_user_code"],
             space_code=r["space_code"],
@@ -226,17 +283,16 @@ async def cross_search_ref_list(
 
 
 async def cross_search_ref_sync(
-    user_id: str,
     agent_id: str,
     refs: list[tuple[str, str, str]],
 ) -> None:
-    """全量同步该 (用户, 智能体) 的引用集合到 refs（入参即最终态）。
+    """全量同步该智能体的引用集合到 refs（入参即最终态）。
 
     refs 每项为 ``(owner_user_code, space_code, space_name)``：
 
     - 入参里有的 -> upsert（新增或刷新时间/名字）；
-    - 库里该 (用户, 智能体) 存在、但不在入参里的 -> 删除；
-    - refs 为空列表 -> 清空该 (用户, 智能体) 的全部引用。
+    - 库里该智能体存在、但不在入参里的 -> 删除；
+    - refs 为空列表 -> 清空该智能体的全部引用。
     与 cross-search-config 的「PUT 整条覆盖」范式一致。
     """
     await _ensure_table()
@@ -246,7 +302,7 @@ async def cross_search_ref_sync(
     # 1) upsert 入参每条
     for owner_user_code, space_code, space_name in refs:
         await cross_search_ref_upsert(
-            user_id, agent_id, owner_user_code, space_code, space_name
+            agent_id, owner_user_code, space_code, space_name
         )
 
     # 2) 删除库里不在入参中的（全量覆盖的「删」）
@@ -254,7 +310,7 @@ async def cross_search_ref_sync(
         placeholders = ", ".join(
             f"(:o{i}, :s{i})" for i in range(len(refs))
         )
-        params: dict[str, Any] = {"user_id": user_id, "agent_id": agent_id}
+        params: dict[str, Any] = {"agent_id": agent_id}
         for i, (o, s, _n) in enumerate(refs):
             params[f"o{i}"] = o
             params[f"s{i}"] = s
@@ -262,7 +318,7 @@ async def cross_search_ref_sync(
             await conn.execute(
                 text(
                     "DELETE FROM agent_cross_search_refs "
-                    "WHERE user_id = :user_id AND agent_id = :agent_id "
+                    "WHERE agent_id = :agent_id "
                     f"AND (owner_user_code, space_code) NOT IN ({placeholders})"
                 ),
                 params,
@@ -272,9 +328,9 @@ async def cross_search_ref_sync(
             await conn.execute(
                 text(
                     "DELETE FROM agent_cross_search_refs "
-                    "WHERE user_id = :user_id AND agent_id = :agent_id"
+                    "WHERE agent_id = :agent_id"
                 ),
-                {"user_id": user_id, "agent_id": agent_id},
+                {"agent_id": agent_id},
             )
 
 
