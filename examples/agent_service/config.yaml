@@ -157,6 +157,7 @@ cross_search:
     Connection: "keep-alive"
     Content-Type: "multipart/form-data"
     jumpcloud-ENV: "BASE"
+    sourceChannel: "1057"
 
 
 # ---------- 空间名称查询（跨知识搜索「引用知识空间」登记时查空间名） ----------

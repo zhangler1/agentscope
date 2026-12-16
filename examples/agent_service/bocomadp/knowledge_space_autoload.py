@@ -51,7 +51,7 @@ async def _has_knowledge_space(user_id: str, agent_id: str) -> bool:
         config = await cross_search_config_get(user_id, agent_id)
         if config is not None and _config_has_retrieval_entry(config):
             return True
-        refs = await cross_search_ref_list(user_id, agent_id)
+        refs = await cross_search_ref_list(agent_id)
         return bool(refs)
     except Exception as exc:  # noqa: BLE001 —— 查询失败按"未配置"处理
         logger.warning(

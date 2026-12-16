@@ -307,11 +307,10 @@ def test_get_cross_search_refs_open_to_non_owner(monkeypatch):
 
     seen: dict = {}
 
-    async def fake_list(user_id, agent_id):
-        seen["user_id"] = user_id
+    async def fake_list(agent_id):
+        seen["agent_id"] = agent_id
         return [
             RefSpaceItem(
-                user_id=user_id,
                 agent_id=agent_id,
                 owner_user_code="ownerX",
                 space_code="SP1",
@@ -323,7 +322,7 @@ def test_get_cross_search_refs_open_to_non_owner(monkeypatch):
     monkeypatch.setattr(mod, "cross_search_ref_list", fake_list)
     request = _fake_request(_FakeStorage(("owner1", "user")))
     items = asyncio.run(mod.list_cross_search_refs("a1", request, "caller1"))
-    assert seen["user_id"] == "owner1"
+    assert seen["agent_id"] == "a1"
     assert items[0]["space_code"] == "SP1"
     assert items[0]["owner_user_code"] == "ownerX"
 
