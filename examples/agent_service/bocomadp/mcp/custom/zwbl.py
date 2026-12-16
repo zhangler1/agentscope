@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""zwbl MCP —— EAGP Agent 工具网关（主进程直连，按请求注入 guwp-token）。
+"""zwbl-1 MCP —— EAGP Agent 工具网关（主进程直连，按请求注入 guwp-token）。
 
 与 ``in_line_tool_gateway.py`` 同属 EAGP Agent 网关：URL 固定、静态头为
 ``agent-key``，每次 chat run 从 ``/chat`` 请求头捕获的 token 动态注入
@@ -18,7 +18,10 @@ from __future__ import annotations
 from agentscope.mcp import HttpMCPConfig, MCPClient
 
 from bocomadp.mcp import ZWBL_MCP_NAME
-from .in_line_tool_gateway import AGENT_KEY, TIMEOUT_SECONDS
+from .in_line_tool_gateway import TIMEOUT_SECONDS
+
+#: 该 packageKey 配套的 agent-key（网关静态鉴权头）。
+AGENT_KEY = "9505639f-9c9a-44d2-ba3c-b4e673a99099"
 
 #: 生产/联调地址与 packageKey。
 MCP_URL = (
@@ -50,4 +53,4 @@ def build(guwp_token: str) -> MCPClient:
 zwbl = build("")
 
 
-__all__ = ["MCP_URL", "build", "zwbl"]
+__all__ = ["AGENT_KEY", "MCP_URL", "build", "zwbl"]

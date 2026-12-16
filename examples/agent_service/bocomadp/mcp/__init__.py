@@ -11,8 +11,8 @@ MEMORY_MCP_NAME = "euvd-memory"
 #: ``mcp__in-line-tool-gateway__``）。
 IN_LINE_TOOL_GATEWAY_NAME = "in-line-tool-gateway"
 
-#: zwbl MCP 的客户端名（工具名前缀 ``mcp__zwbl__``）。
-ZWBL_MCP_NAME = "zwbl"
+#: zwbl-1 MCP 的客户端名（工具名前缀 ``mcp__zwbl-1__``）。
+ZWBL_MCP_NAME = "zwbl-1"
 
 #: 只在应用主进程内直连、不写入 workspace ``.mcp`` / 不经沙箱 MCP 网关的
 #: MCP 名集合。这些客户端的请求头依赖当前 chat 请求（guwp-token）：
