@@ -4,9 +4,9 @@
 设计见 docs/agent-cross-search-ref-design.md。覆盖：
 - 运行时 ``search_cross_backend``：自己的空间 + 多个被引用者的空间按
   owner 分组各调一次网关、结果合并；
-- 存储层 ``agent_cross_search_ref``：upsert（重复不报错）/ list（按 user+agent
-  隔离）/ delete（按四列）/ sync（全量同步：upsert 入参 + 删多余）走内存替身，
-  不依赖真实 MySQL；
+- 存储层 ``agent_cross_search_ref``：upsert（重复不报错）/ list（按智能体
+  共享）/ delete（按三列唯一键）/ sync（全量同步：upsert 入参 + 删多余）走
+  内存替身，不依赖真实 MySQL；
 - 路由 handler：GET 列表 / PUT 全量同步（增删改合一），以及智能体不存在 404。
 
 pytest-asyncio 未安装：异步逻辑用 ``asyncio.run()`` 包裹（与既有测试一致）。
@@ -81,14 +81,12 @@ class _Table:
 
     def upsert(self, p: dict) -> None:
         key = (
-            p["user_id"],
             p["agent_id"],
             p["owner_user_code"],
             p["space_code"],
         )
         for r in self.rows:
             if (
-                r["user_id"],
                 r["agent_id"],
                 r["owner_user_code"],
                 r["space_code"],
@@ -99,7 +97,6 @@ class _Table:
         # INSERT 把 :ts 绑定到 created_at 列，替身按真实列名存
         self.rows.append(
             {
-                "user_id": p["user_id"],
                 "agent_id": p["agent_id"],
                 "owner_user_code": p["owner_user_code"],
                 "space_code": p["space_code"],
@@ -109,11 +106,7 @@ class _Table:
         )
 
     def select(self, p: dict) -> list[dict]:
-        return [
-            dict(r)
-            for r in self.rows
-            if r["user_id"] == p["user_id"] and r["agent_id"] == p["agent_id"]
-        ]
+        return [dict(r) for r in self.rows if r["agent_id"] == p["agent_id"]]
 
     def delete(self, p: dict) -> int:
         before = len(self.rows)
@@ -121,8 +114,7 @@ class _Table:
             r
             for r in self.rows
             if not (
-                r["user_id"] == p["user_id"]
-                and r["agent_id"] == p["agent_id"]
+                r["agent_id"] == p["agent_id"]
                 and r["owner_user_code"] == p["owner_user_code"]
                 and r["space_code"] == p["space_code"]
             )
@@ -140,8 +132,7 @@ class _Table:
             r
             for r in self.rows
             if not (
-                r["user_id"] == params["user_id"]
-                and r["agent_id"] == params["agent_id"]
+                r["agent_id"] == params["agent_id"]
                 and (r["owner_user_code"], r["space_code"]) not in keep
             )
         ]
@@ -149,14 +140,7 @@ class _Table:
 
     def delete_all(self, params: dict) -> int:
         before = len(self.rows)
-        self.rows = [
-            r
-            for r in self.rows
-            if not (
-                r["user_id"] == params["user_id"]
-                and r["agent_id"] == params["agent_id"]
-            )
-        ]
+        self.rows = [r for r in self.rows if r["agent_id"] != params["agent_id"]]
         return before - len(self.rows)
 
 
@@ -307,13 +291,13 @@ def _install_fake_httpx(monkeypatch) -> None:
 
 
 def test_ref_upsert_dedup_and_list(_fake_db):
-    uid, aid = "u1", "a1"
-    _run(ref_module.cross_search_ref_upsert(uid, aid, "A", "SA", "场景A"))
+    aid = "a1"
+    _run(ref_module.cross_search_ref_upsert(aid, "A", "SA", "场景A"))
     # 重复引用同一空间不报错（刷新 created_at / space_name）
-    _run(ref_module.cross_search_ref_upsert(uid, aid, "A", "SA", "场景A改"))
-    _run(ref_module.cross_search_ref_upsert(uid, aid, "B", "SB"))
+    _run(ref_module.cross_search_ref_upsert(aid, "A", "SA", "场景A改"))
+    _run(ref_module.cross_search_ref_upsert(aid, "B", "SB"))
 
-    items = _run(ref_module.cross_search_ref_list(uid, aid))
+    items = _run(ref_module.cross_search_ref_list(aid))
     assert len(items) == 2
     assert sorted((i.owner_user_code, i.space_code) for i in items) == [
         ("A", "SA"),
@@ -322,26 +306,98 @@ def test_ref_upsert_dedup_and_list(_fake_db):
     by_key = {(i.owner_user_code, i.space_code): i for i in items}
     assert by_key[("A", "SA")].space_name == "场景A改"
     assert by_key[("B", "SB")].space_name == ""
-    # 不同 user/agent 隔离
-    assert _run(ref_module.cross_search_ref_list("uX", aid)) == []
+    # 不同智能体之间互不影响
+    assert _run(ref_module.cross_search_ref_list("aX")) == []
 
 
 def test_ref_sync_removes_extra(_fake_db):
-    uid, aid = "u1", "a1"
+    aid = "a1"
     # 先有 A/B/C 三条
     for o, s in [("A", "SA"), ("B", "SB"), ("C", "SC")]:
-        _run(ref_module.cross_search_ref_upsert(uid, aid, o, s))
+        _run(ref_module.cross_search_ref_upsert(aid, o, s))
 
     # 全量同步为 [A]：应删掉 B、C，保留 A（含空间名）
-    _run(ref_module.cross_search_ref_sync(uid, aid, [("A", "SA", "场景A")]))
-    items = _run(ref_module.cross_search_ref_list(uid, aid))
+    _run(ref_module.cross_search_ref_sync(aid, [("A", "SA", "场景A")]))
+    items = _run(ref_module.cross_search_ref_list(aid))
     assert [(i.owner_user_code, i.space_code, i.space_name) for i in items] == [
         ("A", "SA", "场景A")
     ]
 
     # 全量同步为空：清空
-    _run(ref_module.cross_search_ref_sync(uid, aid, []))
-    assert _run(ref_module.cross_search_ref_list(uid, aid)) == []
+    _run(ref_module.cross_search_ref_sync(aid, []))
+    assert _run(ref_module.cross_search_ref_list(aid)) == []
+
+
+# ── 旧表自动迁移（user_id 列 → 智能体级三列）──────────────────────
+
+
+def test_legacy_migration_runs_on_mysql(monkeypatch):
+    """MySQL 方言且存在旧 user_id 列 → 自动去重 + 单条原子 ALTER。"""
+    executed: list[str] = []
+
+    class _MigConn:
+        async def execute(self, sql, params=None):
+            executed.append(str(sql))
+            if "information_schema" in str(sql):
+                return SimpleNamespace(scalar=lambda: 1)
+            return _FakeResult()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _MigEngine:
+        dialect = SimpleNamespace(name="mysql")
+
+        def begin(self):
+            return _MigConn()
+
+        def connect(self):
+            return _MigConn()
+
+    async def _get_engine():
+        return _MigEngine()
+
+    monkeypatch.setattr(ref_module, "_get_engine", _get_engine)
+    monkeypatch.setattr(ref_module, "_initialized_for", None)
+    _run(ref_module._ensure_table())
+    joined = "\n".join(executed)
+    assert "information_schema.columns" in joined
+    assert "DELETE r1 FROM agent_cross_search_refs" in joined
+    assert "JOIN agent_cross_search_refs r2" in joined
+    assert "DROP COLUMN user_id" in joined
+    assert "ADD UNIQUE KEY uq_ref" in joined
+
+
+def test_legacy_migration_skips_non_mysql(monkeypatch):
+    """非 MySQL 方言（单测假引擎/SQLite）→ 不执行任何迁移 SQL。"""
+    executed: list[str] = []
+
+    class _PlainConn:
+        async def execute(self, sql, params=None):
+            executed.append(str(sql))
+            return _FakeResult()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _PlainEngine:  # 没有 dialect 属性，与既有测试假引擎一致
+        def begin(self):
+            return _PlainConn()
+
+    async def _get_engine():
+        return _PlainEngine()
+
+    monkeypatch.setattr(ref_module, "_get_engine", _get_engine)
+    monkeypatch.setattr(ref_module, "_initialized_for", None)
+    _run(ref_module._ensure_table())
+    assert len(executed) == 1  # 只有 CREATE TABLE，无迁移动作
+    assert "CREATE TABLE IF NOT EXISTS" in executed[0]
 
 
 # ── 空间名称解析（网关 queryPageKnSpace.do）────────────────────────
@@ -448,20 +504,31 @@ def test_fetch_space_names_requires_api_url(monkeypatch):
 # ── 运行时分组合并测试 ────────────────────────────────────────────
 
 
+def test_safe_load_refs_failure_returns_empty(monkeypatch):
+    """引用表读取失败 → 返回空列表，不拖垮主检索（覆盖容错分支）。"""
+    async def _boom(agent_id):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(cross_search, "cross_search_ref_list", _boom)
+    token = cross_search._current_agent_id.set("a1")
+    try:
+        assert _run(cross_search._safe_load_refs()) == []
+    finally:
+        cross_search._current_agent_id.reset(token)
+
+
 def test_search_groups_by_owner(monkeypatch):
     _install_fake_httpx(monkeypatch)
     _CapturingClient.calls = []
     ac = AgentCrossSearchConfig(user_code="selfUC", space_code_list=["S1"])
     refs = [
         RefSpaceItem(
-            user_id="u",
             agent_id="a",
             owner_user_code="A",
             space_code="SA",
             created_at=datetime.now(),
         ),
         RefSpaceItem(
-            user_id="u",
             agent_id="a",
             owner_user_code="B",
             space_code="SB",
@@ -491,7 +558,6 @@ def test_search_refs_without_agent_config(monkeypatch):
     _CapturingClient.calls = []
     refs = [
         RefSpaceItem(
-            user_id="u",
             agent_id="a",
             owner_user_code="A",
             space_code="SA",
@@ -507,10 +573,9 @@ def test_search_refs_without_agent_config(monkeypatch):
 
 
 def test_router_list(_fake_db, monkeypatch):
-    async def _list(uid, aid):
+    async def _list(aid):
         return [
             RefSpaceItem(
-                user_id=uid,
                 agent_id=aid,
                 owner_user_code="A",
                 space_code="SA",
@@ -532,13 +597,12 @@ def test_router_list(_fake_db, monkeypatch):
 def test_router_put_sync(_fake_db, monkeypatch):
     captured = []
 
-    async def _sync(uid, aid, refs):
+    async def _sync(aid, refs):
         captured.append(list(refs))
 
-    async def _list(uid, aid):
+    async def _list(aid):
         return [
             RefSpaceItem(
-                user_id=uid,
                 agent_id=aid,
                 owner_user_code="A",
                 space_code="SA",
@@ -597,10 +661,10 @@ def test_router_put_falls_back_to_space_code(monkeypatch):
     """网关异常导致查不到名字时，space_name 用 space_code 兜底，登记照常成功。"""
     captured = []
 
-    async def _sync(uid, aid, refs):
+    async def _sync(aid, refs):
         captured.append(list(refs))
 
-    async def _list(uid, aid):
+    async def _list(aid):
         return []
 
     async def _names(owner):
@@ -629,10 +693,9 @@ def test_router_put_falls_back_to_space_code(monkeypatch):
 
 def test_router_list_falls_back_to_space_code(_fake_db, monkeypatch):
     """历史记录 space_name 为空时，GET 也返回 space_code，前端空校验不会拦。"""
-    async def _list(uid, aid):
+    async def _list(aid):
         return [
             RefSpaceItem(
-                user_id=uid,
                 agent_id=aid,
                 owner_user_code="A",
                 space_code="SA",

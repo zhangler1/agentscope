@@ -569,17 +569,16 @@ async def search_cross_backend(
     return json.dumps(all_results, indent=2, ensure_ascii=False)
 
 
-async def _safe_load_refs(user_id: str) -> list[Any]:
-    """读取指定用户在当前智能体上的引用空间；读失败不影响主搜索（容错）。"""
+async def _safe_load_refs() -> list[Any]:
+    """读取当前智能体的共享引用空间；读失败不影响主搜索（容错）。"""
     agent_id = _current_agent_id.get()
-    if not user_id or not agent_id:
+    if not agent_id:
         return []
     try:
-        return await cross_search_ref_list(user_id, agent_id)
+        return await cross_search_ref_list(agent_id)
     except Exception as exc:
         logger.warning(
-            "CrossSearchRefs: failed to read refs for %s/%s: %s",
-            user_id,
+            "CrossSearchRefs: failed to read refs for agent=%s: %s",
             agent_id,
             exc,
         )
@@ -623,12 +622,12 @@ async def _cross_search_tool_impl(keyword: str) -> str:
         keyword: 用户的完整查询语句。禁止提取关键词或修改用户输入、
             必须严格使用用户提供的完整语句。
     """
-    _caller_id, registry_user_id, params_user_id = _identity_users()
+    _, registry_user_id, params_user_id = _identity_users()
     agent_config = await _get_agent_cross_search_config(params_user_id)
     scope_config = agent_config
     if registry_user_id != params_user_id:
         scope_config = await _get_agent_cross_search_config(registry_user_id)
-    refs = await _safe_load_refs(registry_user_id)
+    refs = await _safe_load_refs()
     request_refs = _load_request_refs()
 
     if agent_config is not None:

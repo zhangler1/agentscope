@@ -25,7 +25,7 @@ def _install(
             raise error
         return config
 
-    async def fake_list(user_id: str, agent_id: str):
+    async def fake_list(agent_id: str):
         if error is not None:
             raise error
         return refs or []

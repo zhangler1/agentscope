@@ -293,26 +293,26 @@ def test_reviewer_sees_others_cross_search_refs(env, monkeypatch):
         space_name = "n"
         created_at = datetime(2026, 1, 1, 0, 0, 0)
 
-    async def fake_list(user_id, agent_id):
-        captured["user_id"] = user_id
+    async def fake_list(agent_id):
+        captured["agent_id"] = agent_id
         return [_FakeItem()]
 
     monkeypatch.setattr(refs_router_mod, "cross_search_ref_list", fake_list)
 
-    # reviewer 看 alice 的 → 以 owner=alice 查询，200
+    # reviewer 看 alice 的 → 200
     resp = client.get(
         f"/agents/{alice_agent}/cross-search-refs", headers=HDR_REVIEWER,
     )
     assert resp.status_code == 200, resp.text
-    assert captured["user_id"] == "alice"
+    assert captured["agent_id"] == alice_agent
 
-    # 普通用户看 alice 的 → 200（只读查询对非创建者放开），仍以 owner=alice 查询
+    # 普通用户看 alice 的 → 200（只读查询对非创建者放开，引用按 agent_id 共享）
     captured.clear()
     resp = client.get(
         f"/agents/{alice_agent}/cross-search-refs", headers=HDR_USER,
     )
     assert resp.status_code == 200, resp.text
-    assert captured["user_id"] == "alice"
+    assert captured["agent_id"] == alice_agent
 
 
 def test_reviewer_can_read_write_others_memory(env):
