@@ -16,12 +16,10 @@ from typing import Any
 from agentscope.tool import FunctionTool, ToolBase
 
 from ..deerflow.custom_params import get_custom_params
-from ..knowledge_identity import get_current_identity
 from ._naming import tool_name
 from .contact_search import contact_search_tool
 from .cross_search import (
     _current_agent_id as _cross_search_agent_id,
-    _current_knowledge_identity as _cross_search_kb_identity,
     _current_user_id as _cross_search_user_id,
     cross_search_tool,
 )
@@ -216,10 +214,9 @@ async def build_enterprise_tools(
     # ── 通用工具（所有智能体可通过添加接口启用，不受 usableTools 控制） ──
     universal_tools: list[ToolBase] = []
 
+    # user_id 仅作日志 caller；跨知识搜索配置读取按 agent_id，不依赖身份。
     _cross_search_user_id.set(user_id)
     _cross_search_agent_id.set(agent_id)
-    # 跨知识搜索按归属人身份读登记；未解析时用调用人。
-    _cross_search_kb_identity.set(get_current_identity())
     universal_tools.append(cross_search_tool)
     universal_tools.append(online_search_tool)
     universal_tools.append(read_tool_result_tool)

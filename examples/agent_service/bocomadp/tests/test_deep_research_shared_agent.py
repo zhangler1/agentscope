@@ -278,22 +278,22 @@ def test_kn_mixed_groups_only_registered_survive():
 # 4) 三个只读 GET 对非创建者放开
 # --------------------------------------------------------------------------
 def test_get_cross_search_config_open_to_non_owner(monkeypatch):
-    """普通用户读别人智能体的跨知识搜索配置 → 200，且按归属人取值。"""
+    """普通用户读别人智能体的跨知识搜索配置 → 200，按 agent_id 读共享配置。"""
     from bocomadp.agent_cross_search_config import AgentCrossSearchConfig
     from bocomadp.routers import agent_cross_search_config as mod
 
     seen: dict = {}
 
-    async def fake_get(user_id, agent_id):
-        seen["user_id"] = user_id
+    async def fake_get(agent_id):
+        seen["agent_id"] = agent_id
         return AgentCrossSearchConfig(user_code="ownerCode")
 
-    monkeypatch.setattr(mod, "cross_search_config_get", fake_get)
+    monkeypatch.setattr(mod, "cross_search_config_get_by_agent", fake_get)
     request = _fake_request(_FakeStorage(("owner1", "user")))
     result = asyncio.run(
         mod.get_agent_cross_search_config("a1", request, "caller1"),
     )
-    assert seen["user_id"] == "owner1"
+    assert seen["agent_id"] == "a1"
     assert result["configured"] is True
     assert result["config"]["user_code"] == "ownerCode"
 

@@ -22,8 +22,8 @@ from agentscope.app.deps import get_current_user_id
 
 from bocomadp.agent_cross_search_config import (
     AgentCrossSearchConfig,
-    cross_search_config_delete,
-    cross_search_config_get,
+    cross_search_config_delete_by_agent,
+    cross_search_config_get_by_agent,
     cross_search_config_upsert,
 )
 from bocomadp.market_audit import log_audit
@@ -60,13 +60,14 @@ async def get_agent_cross_search_config(
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ) -> dict:
-    # 只读：按 agent_id 查归属人，共用智能体的用户也能读；写接口仍锁 owner。
+    # 只读：按 agent_id 查归属人仅用于 404 判定；配置本身按 agent_id 读
+    # （智能体级共享，管理台看到的与运行时用的是同一份）。写接口仍锁 owner。
     storage = getattr(request.app.state, "storage", None)
     owner_id = await resolve_agent_owner_id(storage, agent_id)
     if owner_id is None:
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    config = await cross_search_config_get(owner_id, agent_id)
+    config = await cross_search_config_get_by_agent(agent_id)
     if config is None:
         return {
             "agent_id": agent_id,
@@ -145,7 +146,8 @@ async def reset_agent_cross_search_config(
         raise HTTPException(status_code=404, detail="Agent not found")
     owner_id, _ = resolved
 
-    deleted = await cross_search_config_delete(owner_id, agent_id)
+    # 按 agent_id 删全部行：残留行会被运行时读到，形成"已删还能搜"的幽灵配置。
+    deleted = await cross_search_config_delete_by_agent(agent_id)
     from bocomadp.agent_touch import touch_agent
     await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人重置跨知识搜索留痕
