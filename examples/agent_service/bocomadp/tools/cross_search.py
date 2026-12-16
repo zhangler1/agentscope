@@ -37,7 +37,7 @@ except ImportError:
 
 from ..agent_cross_search_config import (
     AgentCrossSearchConfig,
-    cross_search_config_get,
+    cross_search_config_get_by_agent,
 )
 from ..agent_cross_search_ref import cross_search_ref_list
 from ..config.cross_search_config import CrossSearchConfig, get_cross_search_config
@@ -48,6 +48,7 @@ logger = logging.getLogger("bocomadp.cross_search")
 #: 事件通道日志（与 events.log 同通道，便于按事件时间线核对检索行为）。
 _events_logger = logging.getLogger("as")
 
+#: 仅日志用途（enterprise.py 每轮注入 caller），不参与配置读取。
 _current_user_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "cross_search_user_id",
     default="",
@@ -58,54 +59,34 @@ _current_agent_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     default="",
 )
 
-#: 本轮知识库身份（归属人 / 登记读取人 / 参数读取人），未设时按调用人读。
-_current_knowledge_identity: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "cross_search_knowledge_identity",
-    default=None,
-)
 
-
-def _identity_users() -> tuple[str, str, str]:
-    """返回 ``(调用人, 登记读取人, 参数读取人)``。
-
-    未写入知识库身份时（老路径 / 单测）三者都退回调用人，行为与改造前一致。
-    """
-    caller_id = _current_user_id.get()
-    identity = _current_knowledge_identity.get()
-    if identity is None:
-        return caller_id, caller_id, caller_id
-    return (
-        identity.caller_id or caller_id,
-        identity.registry_user_id or caller_id,
-        identity.params_user_id or caller_id,
-    )
-
-
-async def _get_agent_cross_search_config(
-    user_id: str,
-) -> AgentCrossSearchConfig | None:
-    """从 PG 读取指定用户在当前智能体上的跨知识搜索配置。
+async def _get_agent_cross_search_config() -> tuple[
+    AgentCrossSearchConfig | None,
+    str | None,
+]:
+    """按 agent_id 读取当前智能体的跨知识搜索配置（智能体级共享）。
 
     优先级：智能体级配置（PG）> config.yaml 全局默认。
     智能体配置由管理接口 ``PUT /agents/{id}/cross-search-config`` 写入，
     与对话请求无关，属于智能体级别（所有会话共享）。
 
-    Args:
-        user_id: 配置所属用户 id（登记读取人 / 参数读取人）。
+    Returns:
+        ``(config, error)``：读成功但库里没配 → ``(None, None)``（miss）；
+        读库异常 → ``(None, 错误描述)``（failed），供日志区分"没配"与"读失败"。
     """
     agent_id = _current_agent_id.get()
-    if not user_id or not agent_id:
-        return None
+    if not agent_id:
+        return None, None
     try:
-        return await cross_search_config_get(user_id, agent_id)
+        config = await cross_search_config_get_by_agent(agent_id)
     except Exception as exc:
         logger.warning(
-            "CrossSearchParams: failed to read agent config for %s/%s: %s",
-            user_id,
+            "CrossSearchParams: failed to read agent config for %s: %s",
             agent_id,
             exc,
         )
-        return None
+        return None, str(exc)
+    return config, None
 
 
 def _build_req_message(
@@ -339,6 +320,71 @@ def _extract_results(
     return all_results
 
 
+def _effective_query_params(
+    agent_config: AgentCrossSearchConfig | None,
+    config: CrossSearchConfig,
+) -> tuple[str, Any, Any]:
+    """日志用的最终生效检索参数（与 _build_req_message 同口径）。"""
+    if agent_config is not None:
+        return (
+            agent_config.search_type or config.search_type,
+            (
+                agent_config.text_top_n
+                if agent_config.text_top_n is not None
+                else config.text_top_n
+            ),
+            (
+                agent_config.vector_top_n
+                if agent_config.vector_top_n is not None
+                else config.vector_top_n
+            ),
+        )
+    return config.search_type, config.text_top_n, config.vector_top_n
+
+
+def _count_real_hits(results: list[dict[str, Any]]) -> int:
+    """命中条数：扣除「未找到相关内容」占位条后的真实结果数。"""
+    return sum(1 for r in results if "info" not in r)
+
+
+def _classify_value_error(message: str) -> str:
+    """区分 ValueError 的来源：配置缺失 / 网关拒绝 / 其它。
+
+    ValueError 有三类出处：api_url / caller 缺失（配置缺失）、
+    userCode 缺失（配置缺失）、TRAN_SUCCESS != 1 或 JSON 解析失败
+    （网关拒绝 / 报文不合法）。不分类会把「配置没填」误判成「网关拒绝」。
+    """
+    if "is required" in message:
+        return "config_missing"
+    if "cross search failed" in message or "invalid JSON" in message:
+        return "gateway_rejected"
+    return "unknown"
+
+
+def _log_cross_search_final(agent_id: str, keyword: str, result: str) -> None:
+    """工具实现收尾日志：模型最终拿到几条、有没有错误对象。
+
+    必须打在工具实现层（错误对象在这里生成），打在网关合并函数末尾时
+    error 条数恒为 0，失去判错价值。
+    """
+    try:
+        items = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        items = []
+    if not isinstance(items, list):
+        items = []
+    info_count = sum(1 for r in items if isinstance(r, dict) and "info" in r)
+    error_count = sum(1 for r in items if isinstance(r, dict) and "error" in r)
+    _events_logger.info(
+        "CROSS_SEARCH_FINAL agent=%s keyword_len=%d total=%d info=%d error=%d",
+        agent_id,
+        len(keyword),
+        len(items),
+        info_count,
+        error_count,
+    )
+
+
 async def _post_gateway(
     config: CrossSearchConfig,
     req_message: str,
@@ -366,14 +412,31 @@ async def _post_gateway(
         raise ValueError(f"cross search returned invalid JSON: {exc}") from exc
 
     rsp_head = payload.get("RSP_HEAD", {})
+    results = _extract_results(payload, keyword)
+    # 命中条数扣除「未找到相关内容」占位条（空结果时占位长度为 1，不是 0）
+    hits = sum(1 for r in results if "info" not in r)
+    _events_logger.info(
+        "CROSS_SEARCH_GATEWAY_RESULT http_status=%s trans_success=%s "
+        "process_status=%s error_message=%s hits=%d",
+        getattr(response, "status_code", ""),
+        rsp_head.get("TRAN_SUCCESS", ""),
+        rsp_head.get("PROCESS_STATUS_CODE", ""),
+        rsp_head.get("ERROR_MESSAGE", ""),
+        hits,
+    )
     if rsp_head.get("TRAN_SUCCESS") != "1":
         process_status = rsp_head.get("PROCESS_STATUS_CODE", "")
-        detail = payload.get("RSP_BODY", {}).get("error", "")
+        # 网关可能把失败原因写在 RSP_BODY.error 或 RSP_HEAD.ERROR_MESSAGE，
+        # 两处都读，避免把业务拒绝读成空串。
+        detail = (
+            payload.get("RSP_BODY", {}).get("error", "")
+            or rsp_head.get("ERROR_MESSAGE", "")
+        )
         raise ValueError(
             f"cross search failed (status={process_status}): {detail}",
         )
 
-    return _extract_results(payload, keyword)
+    return results
 
 
 def _resolve_request_refs(
@@ -514,7 +577,9 @@ async def search_cross_backend(
     Args:
         agent_config: 检索参数来源（智能体归属人的配置）。
         scope_config: 检索空间来源（无 ``@kn`` 时用谁的自配空间）；为
-            None 时退回 ``agent_config``。
+            None 时退回 ``agent_config``。当前配置读取已统一按 ``agent_id``，
+            传入的 ``scope_config`` 恒等于 ``agent_config``，该回退保留是为
+            兼容既有调用（含单测）。
     """
     config = get_cross_search_config()
     if not config.api_url:
@@ -550,8 +615,24 @@ async def search_cross_backend(
             by_owner.setdefault(r.owner_user_code, []).append(r.space_code)
         groups.extend(by_owner.items())
 
+    if not groups:
+        # 一次网关请求都没发——最容易被误判成「工具坏了」的情况。
+        _events_logger.warning(
+            "CROSS_SEARCH_NO_GROUP agent=%s keyword_len=%d caller=%s "
+            "config_hit=%s",
+            _current_agent_id.get(),
+            len(keyword),
+            _current_user_id.get(),
+            bool(scope_config is not None and scope_config.space_code_list),
+        )
+        return json.dumps([], ensure_ascii=False)
+
     # 2) 逐个 owner 调一次网关，合并结果
     all_results: list[dict[str, Any]] = []
+    search_type, text_top_n, vector_top_n = _effective_query_params(
+        agent_config,
+        config,
+    )
     for user_code, codes in groups:
         if not codes:
             continue
@@ -562,9 +643,30 @@ async def search_cross_backend(
             user_code=user_code,
             space_code_list=codes,
         )
-        all_results.extend(
-            await _post_gateway(config, req_message, keyword),
+        _events_logger.info(
+            "CROSS_SEARCH_GATEWAY_CALL agent=%s user_code=%s spaces=%s "
+            "search_type=%s text_top_n=%s vector_top_n=%s api_url=%s "
+            "header_keys=%s",
+            _current_agent_id.get(),
+            user_code,
+            codes,
+            search_type,
+            text_top_n,
+            vector_top_n,
+            config.api_url,
+            ",".join(sorted(config.headers.keys())),
         )
+        group_results = await _post_gateway(config, req_message, keyword)
+        _events_logger.info(
+            "CROSS_SEARCH_EMPTY_RESULT agent=%s keyword_len=%d user_code=%s "
+            "spaces=%s hits=%d",
+            _current_agent_id.get(),
+            len(keyword),
+            user_code,
+            codes,
+            _count_real_hits(group_results),
+        )
+        all_results.extend(group_results)
 
     return json.dumps(all_results, indent=2, ensure_ascii=False)
 
@@ -622,48 +724,94 @@ async def _cross_search_tool_impl(keyword: str) -> str:
         keyword: 用户的完整查询语句。禁止提取关键词或修改用户输入、
             必须严格使用用户提供的完整语句。
     """
-    _, registry_user_id, params_user_id = _identity_users()
-    agent_config = await _get_agent_cross_search_config(params_user_id)
-    scope_config = agent_config
-    if registry_user_id != params_user_id:
-        scope_config = await _get_agent_cross_search_config(registry_user_id)
+    # 配置统一按 agent_id 读（智能体级共享），只读一次。
+    agent_id = _current_agent_id.get()
+    agent_config, config_error = await _get_agent_cross_search_config()
     refs = await _safe_load_refs()
     request_refs = _load_request_refs()
 
-    if agent_config is not None:
-        logger.info(
-            "CrossSearchParams: agent_config loaded for agent=%s, "
-            "user_code=%s, space_codes=%s",
-            _current_agent_id.get(),
-            agent_config.user_code,
-            agent_config.space_code_list,
+    if config_error:
+        logger.warning(
+            "CrossSearchParams: agent config read failed for agent=%s: %s",
+            agent_id,
+            config_error,
         )
+    config_read = (
+        "hit" if agent_config is not None
+        else ("failed" if config_error else "miss")
+    )
+    _events_logger.info(
+        "CROSS_SEARCH_CONFIG agent=%s config_read=%s user_code=%s "
+        "space_codes=%s refs_count=%d request_refs_count=%d",
+        agent_id,
+        config_read,
+        getattr(agent_config, "user_code", "") or "",
+        getattr(agent_config, "space_code_list", None),
+        len(refs),
+        len(request_refs),
+    )
+    _events_logger.info(
+        "CROSS_SEARCH_INVOKE agent=%s keyword_len=%d caller=%s "
+        "request_refs=%d refs=%d",
+        agent_id,
+        len(keyword),
+        _current_user_id.get(),
+        len(request_refs),
+        len(refs),
+    )
 
     try:
-        return await search_cross_backend(
+        result = await search_cross_backend(
             keyword,
             agent_config=agent_config,
-            scope_config=scope_config,
             refs=refs,
             request_refs=request_refs,
         )
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         logger.error("Cross search request timed out.", exc_info=True)
-        return json.dumps([{"error": "跨知识搜索请求超时。"}], ensure_ascii=False)
+        _events_logger.error(
+            "CROSS_SEARCH_ERROR_TIMEOUT agent=%s keyword_len=%d detail=%s",
+            agent_id,
+            len(keyword),
+            str(exc)[:200],
+        )
+        result = json.dumps([{"error": "跨知识搜索请求超时。"}], ensure_ascii=False)
     except httpx.HTTPError as exc:
         logger.error("Cross search request failed: %s", exc, exc_info=True)
-        return json.dumps(
+        _events_logger.error(
+            "CROSS_SEARCH_ERROR_HTTP agent=%s keyword_len=%d detail=%s",
+            agent_id,
+            len(keyword),
+            str(exc)[:200],
+        )
+        result = json.dumps(
             [{"error": f"跨知识搜索请求失败: {exc}"}],
             ensure_ascii=False,
         )
     except ValueError as exc:
-        return json.dumps([{"error": f"{exc}"}], ensure_ascii=False)
+        _events_logger.error(
+            "CROSS_SEARCH_ERROR_GATEWAY agent=%s keyword_len=%d category=%s "
+            "detail=%s",
+            agent_id,
+            len(keyword),
+            _classify_value_error(str(exc)),
+            str(exc)[:200],
+        )
+        result = json.dumps([{"error": f"{exc}"}], ensure_ascii=False)
     except Exception as exc:
         logger.error("Unexpected cross search error: %s", exc, exc_info=True)
-        return json.dumps(
+        _events_logger.error(
+            "CROSS_SEARCH_ERROR_UNEXPECTED agent=%s keyword_len=%d detail=%s",
+            agent_id,
+            len(keyword),
+            str(exc)[:200],
+        )
+        result = json.dumps(
             [{"error": f"跨知识搜索失败: {exc}"}],
             ensure_ascii=False,
         )
+    _log_cross_search_final(agent_id, keyword, result)
+    return result
 
 
 if FunctionTool is not None and ToolMiddlewareBase is not None:
@@ -683,5 +831,4 @@ __all__ = [
     "search_cross_backend",
     "_current_user_id",
     "_current_agent_id",
-    "_current_knowledge_identity",
 ]

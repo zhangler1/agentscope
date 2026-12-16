@@ -146,6 +146,16 @@ async def cross_search_config_upsert(
                 "ts": datetime.now(),
             },
         )
+        # 同一智能体只保留一行：清掉同 agent_id 下其它 user_id 的历史行
+        # （正常只有归属人写入，多行只在人工改库时出现；残留行会被运行时
+        # 按 agent_id 读到，形成"管理台已删、对话还在搜"的幽灵配置）。
+        await conn.execute(
+            text(
+                "DELETE FROM agent_cross_search_configs "
+                "WHERE agent_id = :agent_id AND user_id != :user_id"
+            ),
+            {"agent_id": agent_id, "user_id": user_id},
+        )
 
 
 async def cross_search_config_get(
@@ -203,9 +213,75 @@ async def cross_search_config_delete(user_id: str, agent_id: str) -> bool:
     return result.rowcount > 0
 
 
+def _config_from_row(row: Any) -> AgentCrossSearchConfig:
+    """把查询行转成配置模型（get_by_agent 与既有 get 共用同一行结构）。"""
+    text_top_n_val = row["text_top_n"]
+    vector_top_n_val = row["vector_top_n"]
+    return AgentCrossSearchConfig(
+        user_code=row["user_code"],
+        search_type=row["search_type"],
+        space_code_list=_load_list(row["space_code_list"]),
+        team_space_code_list=_load_list(row["team_space_code_list"]),
+        psnl_space_code_id=row["psnl_space_code_id"],
+        psnl_category_id_list=_load_list(row["psnl_category_id_list"]),
+        customized_tag_list=_load_list(row["customized_tag_list"]),
+        text_top_n=int(text_top_n_val) if text_top_n_val is not None else None,
+        vector_top_n=int(vector_top_n_val) if vector_top_n_val is not None else None,
+    )
+
+
+async def cross_search_config_get_by_agent(
+    agent_id: str,
+) -> AgentCrossSearchConfig | None:
+    """按 agent_id 读取自配配置（智能体级共享读）。
+
+    历史脏数据同一 agent_id 多行时取 ``updated_at`` 最近的一行，不迁移；
+    正常只有一个智能体一行（写入者恒为归属人）。
+    """
+    await _ensure_table()
+    engine = await _get_engine()
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT user_code, search_type, space_code_list, "
+                    "team_space_code_list, psnl_space_code_id, "
+                    "psnl_category_id_list, customized_tag_list, "
+                    "text_top_n, vector_top_n "
+                    "FROM agent_cross_search_configs "
+                    "WHERE agent_id = :agent_id "
+                    "ORDER BY updated_at DESC LIMIT 1"
+                ),
+                {"agent_id": agent_id},
+            )
+        ).mappings().first()
+    return _config_from_row(row) if row is not None else None
+
+
+async def cross_search_config_delete_by_agent(agent_id: str) -> bool:
+    """删除该智能体的全部自配配置行（避免残留行仍被运行时读到）。"""
+    await _ensure_table()
+    engine = await _get_engine()
+    from sqlalchemy import text
+
+    async with engine.begin() as conn:
+        result = await conn.execute(
+            text(
+                "DELETE FROM agent_cross_search_configs "
+                "WHERE agent_id = :agent_id"
+            ),
+            {"agent_id": agent_id},
+        )
+    return result.rowcount > 0
+
+
 __all__ = [
     "AgentCrossSearchConfig",
     "cross_search_config_upsert",
     "cross_search_config_get",
     "cross_search_config_delete",
+    "cross_search_config_get_by_agent",
+    "cross_search_config_delete_by_agent",
 ]

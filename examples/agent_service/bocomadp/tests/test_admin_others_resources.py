@@ -9,8 +9,9 @@
 2. ``GET /agents/{id}/tools``：reviewer 看别人的 → 200；普通用户 → 200
    （深度研究共用预配置智能体：三个只读查询对非创建者放开）。
 3. ``GET/PUT /agents/{id}/cross-search-config``、
-   ``GET /agents/{id}/cross-search-refs``：一律以真实 owner 作主键查询
-   （monkeypatch 掉 MySQL 后端避免依赖外部库）；写接口（PUT）普通用户仍 404。
+   ``GET /agents/{id}/cross-search-refs``：GET 按 ``agent_id`` 共享读取
+   （配置不按人隔离），写接口（PUT）仍以真实 owner 落库且普通用户 404
+   （monkeypatch 掉 MySQL 后端避免依赖外部库）。
 
 pytest-asyncio 未安装：异步逻辑用 asyncio.run() 包裹。
 """
@@ -179,35 +180,35 @@ def test_reviewer_sees_others_cross_search_config(env, monkeypatch):
     captured = {}
     real_config = config_mod.AgentCrossSearchConfig(user_code="captured")
 
-    async def fake_get(user_id, agent_id):
-        captured["user_id"] = user_id
+    async def fake_get(agent_id):
+        captured["agent_id"] = agent_id
         return real_config
 
     monkeypatch.setattr(
-        config_router_mod, "cross_search_config_get", fake_get,
+        config_router_mod, "cross_search_config_get_by_agent", fake_get,
     )
 
-    # reviewer 看 alice 的 → 以 owner=alice 查询，200
+    # reviewer 看 alice 的 → 200（404 判定走 owner 反查），按 agent_id 读
     resp = client.get(
         f"/agents/{alice_agent}/cross-search-config", headers=HDR_REVIEWER,
     )
     assert resp.status_code == 200, resp.text
-    assert captured["user_id"] == "alice"
+    assert captured["agent_id"] == alice_agent
 
-    # 普通用户看 alice 的 → 200（只读查询对非创建者放开），仍以 owner=alice 查询
+    # 普通用户看 alice 的 → 200（只读查询对非创建者放开），同样按 agent_id 读
     resp = client.get(
         f"/agents/{alice_agent}/cross-search-config", headers=HDR_USER,
     )
     assert resp.status_code == 200, resp.text
-    assert captured["user_id"] == "alice"
+    assert captured["agent_id"] == alice_agent
 
-    # alice 自己看 → 仍以 owner=alice 查询
+    # alice 自己看 → 管理台与运行时看到的是同一份配置
     captured.clear()
     resp = client.get(
         f"/agents/{alice_agent}/cross-search-config", headers=HDR_ALICE,
     )
     assert resp.status_code == 200
-    assert captured["user_id"] == "alice"
+    assert captured["agent_id"] == alice_agent
 
 
 def test_reviewer_sets_others_cross_search_config(env, monkeypatch, caplog):
