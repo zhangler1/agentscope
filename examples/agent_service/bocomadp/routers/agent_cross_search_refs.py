@@ -5,8 +5,9 @@ GET    /agents/{agent_id}/cross-search-refs                                — �
 PUT    /agents/{agent_id}/cross-search-refs                                — 全量同步引用（UPSERT 入参 + 删除多余，增删改合一）
 
 与现有 cross-search-config（用户自己拥有的空间）接口完全独立、互不干扰；
-引用按 (登录用户, 智能体) 隔离；运行时 cross_search 工具会把"自己的 + 引用的"
-按 owner_user_code 分组多次调网关并合并结果。
+引用是智能体级共享配置（挂 agent_id，不挂使用者），所有能访问该智能体的
+用户都能读到；写接口仍锁归属人/管理员。运行时 cross_search 工具会把
+"自己的 + 引用的"按 owner_user_code 分组多次调网关并合并结果。
 
 space_name 由后端在 PUT 时调网关（queryPageKnSpace.do）按 owner 查企业
 知识空间列表、用 space_code 匹配 spaceId 解析而来；查不到或网关异常时
@@ -98,7 +99,7 @@ def _item_view(it: Any) -> dict:
 
 @agent_cross_search_refs_router.get(
     "/{agent_id}/cross-search-refs",
-    summary="列出当前用户在该智能体引用的所有知识空间",
+    summary="列出该智能体引用的所有知识空间（共享清单，任何使用者可读）",
 )
 async def list_cross_search_refs(
     agent_id: str,
@@ -111,7 +112,7 @@ async def list_cross_search_refs(
     if owner_id is None:
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    items = await cross_search_ref_list(owner_id, agent_id)
+    items = await cross_search_ref_list(agent_id)
     return [_item_view(it) for it in items]
 
 
@@ -136,7 +137,7 @@ async def set_cross_search_refs(
         for it in body
     ]
 
-    await cross_search_ref_sync(owner_id, agent_id, refs)
+    await cross_search_ref_sync(agent_id, refs)
     from bocomadp.agent_touch import touch_agent
     await touch_agent(getattr(request.app.state, "storage", None), agent_id)
     # 管理员代他人同步引用知识空间留痕
@@ -147,7 +148,7 @@ async def set_cross_search_refs(
         detail=f"管理员同步引用知识空间(owner={owner_id}, n={len(refs)})",
     )
 
-    items = await cross_search_ref_list(owner_id, agent_id)
+    items = await cross_search_ref_list(agent_id)
     logger.info(
         "agent_cross_search_refs: %s synced %d ref(s) (user=%s)",
         agent_id,

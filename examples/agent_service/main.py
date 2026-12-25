@@ -396,10 +396,7 @@ async def build_agent_tools(
 
     from bocomadp.deerflow.custom_params import get_custom_params
     from bocomadp.knowledge_space_autoload import knowledge_space_auto_tools
-    from bocomadp.knowledge_identity import (
-        resolve_knowledge_identity,
-        set_current_identity,
-    )
+    from bocomadp.knowledge_identity import resolve_knowledge_identity
     from bocomadp.routers.agent_tools import _tool_whitelists
     from bocomadp.tools.enterprise import (
         usable_enterprise_tool_names,
@@ -409,9 +406,9 @@ async def build_agent_tools(
     _cp = get_custom_params()
     usable = _cp.get("usableTools")
 
-    # 每轮解析知识库身份，供检索工具按归属人读配置。
-    identity = await resolve_knowledge_identity(user_id, agent_id)
-    set_current_identity(identity)
+    # 每轮解析知识库身份只为打 CROSS_SEARCH_IDENTITY 日志；
+    # 检索配置读取按 agent_id，身份不再参与。
+    await resolve_knowledge_identity(user_id, agent_id)
 
     tools = tool_registry.list_tools()
     project_tool_names = {getattr(t, "name", "") for t in tools}
@@ -462,15 +459,32 @@ async def build_agent_tools(
     # 配置了知识库（自配空间 / 引用登记的空间）→ 自动放行检索工具，
     # 免去"配了知识库还要去工具页再勾一次"的漏配。与白名单、请求级
     # usableTools 取并集，三条来源互不覆盖。
-    enterprise_allowed |= await knowledge_space_auto_tools(
-        identity.registry_user_id,
-        agent_id,
-    )
+    auto_tools = await knowledge_space_auto_tools(agent_id)
+    enterprise_allowed |= auto_tools
     tools = [
         t for t in tools
         if getattr(t, "name", "") in project_tool_names
         or getattr(t, "name", "") in enterprise_allowed
     ]
+
+    # 检索工具本轮是否真的挂上，以及三个放行来源各自是否命中
+    # （排查"配了知识库却搜不到"的入口日志）。
+    try:
+        from bocomadp.tools._naming import tool_name
+
+        search_tool_name = tool_name("混合搜索", "cross_search")
+        mounted_names = {getattr(t, "name", "") for t in tools}
+        logging.getLogger("as").info(
+            "CROSS_SEARCH_TOOL_MOUNT agent=%s mounted=%s whitelist=%s "
+            "usable_tools=%s auto=%s",
+            agent_id,
+            search_tool_name in mounted_names,
+            search_tool_name in set(whitelist),
+            search_tool_name in usable_enterprise,
+            search_tool_name in auto_tools,
+        )
+    except Exception:
+        pass
 
     return tools
 

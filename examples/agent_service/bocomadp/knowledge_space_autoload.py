@@ -19,6 +19,8 @@ import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+#: 事件通道日志（与 events.log 同通道）；原 ``bocomadp.*`` logger 保留双写。
+_events_logger = logging.getLogger("as")
 
 
 def _config_has_retrieval_entry(config: Any) -> bool:
@@ -34,24 +36,25 @@ def _config_has_retrieval_entry(config: Any) -> bool:
     return bool(getattr(config, "space_code_list", None))
 
 
-async def _has_knowledge_space(user_id: str, agent_id: str) -> bool:
+async def _has_knowledge_space(agent_id: str) -> bool:
     """该智能体是否配置了知识库（自配空间或引用登记的空间）。
 
+    自配配置按 ``agent_id`` 读（智能体级共享），与调用人是谁无关。
+
     Args:
-        user_id: 登录用户 id。
         agent_id: 智能体 id。
 
     Returns:
         `bool`: 自配配置里有检索入口、或引用表有行 → True。
     """
     try:
-        from .agent_cross_search_config import cross_search_config_get
+        from .agent_cross_search_config import cross_search_config_get_by_agent
         from .agent_cross_search_ref import cross_search_ref_list
 
-        config = await cross_search_config_get(user_id, agent_id)
+        config = await cross_search_config_get_by_agent(agent_id)
         if config is not None and _config_has_retrieval_entry(config):
             return True
-        refs = await cross_search_ref_list(user_id, agent_id)
+        refs = await cross_search_ref_list(agent_id)
         return bool(refs)
     except Exception as exc:  # noqa: BLE001 —— 查询失败按"未配置"处理
         logger.warning(
@@ -60,10 +63,15 @@ async def _has_knowledge_space(user_id: str, agent_id: str) -> bool:
             exc,
             exc_info=True,
         )
+        _events_logger.warning(
+            "knowledge space autodetect failed (agent=%s): %s",
+            agent_id,
+            exc,
+        )
         return False
 
 
-async def knowledge_space_auto_tools(user_id: str, agent_id: str) -> set[str]:
+async def knowledge_space_auto_tools(agent_id: str) -> set[str]:
     """返回该智能体因"配置了知识库"而自动放行的工具名（运行时形态）。
 
     工具名从工具对象上读，不写死中文——运行时名随
@@ -74,7 +82,12 @@ async def knowledge_space_auto_tools(user_id: str, agent_id: str) -> set[str]:
         `set[str]`: 需要自动放行的工具名集合；未配置知识库或读取失败
         → 空集合（不放行，也不抛异常）。
     """
-    if not await _has_knowledge_space(user_id, agent_id):
+    if not await _has_knowledge_space(agent_id):
+        # 未放行也打一条：排查「配了知识库但工具没出现」时能确认判定结果。
+        _events_logger.info(
+            "CROSS_SEARCH_AUTODETECT agent=%s tool='' enabled=no",
+            agent_id,
+        )
         return set()
 
     try:
@@ -109,6 +122,11 @@ async def knowledge_space_auto_tools(user_id: str, agent_id: str) -> set[str]:
         "knowledge space autodetect: auto-enable search tool %r (agent=%s)",
         name,
         agent_id,
+    )
+    _events_logger.info(
+        "CROSS_SEARCH_AUTODETECT agent=%s tool=%s enabled=yes",
+        agent_id,
+        name,
     )
     return {name}
 

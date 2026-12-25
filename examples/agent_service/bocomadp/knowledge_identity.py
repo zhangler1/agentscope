@@ -27,15 +27,20 @@
 （``@kn`` 是管理员显式授权给使用者的检索范围）；不带 ``@kn`` 时普通用户
 仍按自己的登记读（存量行为，读不到归属人的知识库），但检索参数统一取
 归属人的智能体级配置，避免"能搜但结果不一样"。
+
+身份传递链（ContextVar）已退休：检索链路统一按 ``agent_id`` 读配置，
+本模块不再把身份写入上下文；``registry_user_id`` / ``params_user_id``
+仅用于日志与测试断言。
 """
 from __future__ import annotations
 
-import contextvars
 import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
 logger = logging.getLogger("bocomadp.knowledge_identity")
+#: 事件通道日志（与 events.log 同通道）；原 ``bocomadp.*`` logger 保留双写。
+_events_logger = logging.getLogger("as")
 
 
 @dataclass(frozen=True)
@@ -59,11 +64,6 @@ class KnowledgeIdentity:
 #: 框架 storage（用于按 agent_id 反查归属人），由 main.py lifespan 绑定。
 _storage: Any = None
 
-#: 本轮对话的知识库身份（每轮建 agent 时写入，随 run 的上下文传递）。
-_current_identity: contextvars.ContextVar[Optional[KnowledgeIdentity]] = (
-    contextvars.ContextVar("bocomadp_knowledge_identity", default=None)
-)
-
 
 def bind_storage(storage: Any) -> None:
     """绑定框架 storage（启动期调用一次）。"""
@@ -74,16 +74,6 @@ def bind_storage(storage: Any) -> None:
 def get_storage() -> Any:
     """返回已绑定的框架 storage（未绑定时为 None）。"""
     return _storage
-
-
-def set_current_identity(identity: Optional[KnowledgeIdentity]) -> None:
-    """写入本轮对话的知识库身份。"""
-    _current_identity.set(identity)
-
-
-def get_current_identity() -> Optional[KnowledgeIdentity]:
-    """读取本轮对话的知识库身份（未写入时为 None）。"""
-    return _current_identity.get()
 
 
 def _request_has_refs() -> bool:
@@ -153,14 +143,23 @@ async def resolve_knowledge_identity(
         has_request_refs=has_request_refs,
         is_reviewer=is_reviewer,
     )
+    # 身份不再决定配置读取（检索统一按 agent_id），不打 registry / params，
+    # 避免误导「是不是 registry 不对导致读不到」。
     logger.info(
         "knowledge identity resolved (agent=%s, caller=%s, owner=%s, "
-        "registry=%s, params=%s, refs=%s, reviewer=%s)",
+        "refs=%s, reviewer=%s)",
         agent_id,
         caller_id,
         identity.owner_id,
-        identity.registry_user_id,
-        identity.params_user_id,
+        identity.has_request_refs,
+        identity.is_reviewer,
+    )
+    _events_logger.info(
+        "CROSS_SEARCH_IDENTITY agent=%s caller=%s owner=%s refs=%s "
+        "reviewer=%s",
+        agent_id,
+        caller_id,
+        identity.owner_id,
         identity.has_request_refs,
         identity.is_reviewer,
     )
@@ -170,8 +169,6 @@ async def resolve_knowledge_identity(
 __all__ = [
     "KnowledgeIdentity",
     "bind_storage",
-    "get_current_identity",
     "get_storage",
     "resolve_knowledge_identity",
-    "set_current_identity",
 ]
